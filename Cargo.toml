@@ -1,0 +1,32 @@
+[package]
+name = "acp-rs-python"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Jack4A/acp-py"
+description = "Python bindings for the acp-rs agent SDK"
+include = ["/src/**", "/Cargo.lock", "/pyproject.toml", "/python/**", "/tests/**", "/scripts/**", "/README.md", "/CHANGELOG.md", "/CONTRIBUTING.md", "/LICENSE-*"]
+
+[lib]
+name = "_native"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+acp-rs = { git = "https://github.com/Jack4A/acp-rs.git", rev = "9a88179fb17e5185d15f1777b063bea1ea6da6a3", version = "0.1.0" }
+acp-rs-bindings = { git = "https://github.com/Jack4A/acp-rs.git", rev = "9a88179fb17e5185d15f1777b063bea1ea6da6a3", version = "0.1.0" }
+pyo3 = { version = "=0.30.1", features = ["abi3-py310"] }
+pyo3-async-runtimes = { version = "=0.30.0", features = ["tokio-runtime"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync"] }
+
+[features]
+extension-module = ["pyo3/extension-module"]
+
+[profile.release]
+strip = true
+lto = "thin"

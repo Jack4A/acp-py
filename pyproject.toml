@@ -1,0 +1,35 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "acp-py"
+version = "0.1.0"
+description = "Async Python SDK for local coding agents, powered by the acp-rs Rust core"
+requires-python = ">=3.10"
+license = "MIT OR Apache-2.0"
+readme = "python/README.md"
+authors = [{name = "Jack4A"}]
+keywords = ["agent", "acp", "codex", "claude", "opencode"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Rust",
+  "Framework :: AsyncIO",
+  "Typing :: Typed",
+]
+
+[project.urls]
+Repository = "https://github.com/Jack4A/acp-py"
+
+[tool.maturin]
+manifest-path = "Cargo.toml"
+python-source = "python"
+module-name = "acp_rs._native"
+features = ["extension-module"]
+include = [{ path = "python/acp_rs/THIRD-PARTY-NOTICES.txt", format = "wheel" }]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+files = ["python/acp_rs", "python/typecheck.py"]
