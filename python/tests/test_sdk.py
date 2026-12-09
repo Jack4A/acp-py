@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-from acp_rs import Agent, SdkError
+from acp_py import Agent, SdkError
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / 'tests/support/agent.py'
@@ -380,7 +380,7 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pidfile = Path(tmp) / 'pid'
             code = f'''import asyncio
-from acp_rs import Agent
+from acp_py import Agent
 async def main():
     a = await Agent.command({sys.executable!r}, args=[{str(FIXTURE)!r}], env={{'ACP_TEST_PID_FILE': {str(pidfile)!r}}}, on_permission=lambda req: False)
     await a.session()

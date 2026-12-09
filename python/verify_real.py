@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 
-from acp_rs import Agent
+from acp_py import Agent
 
 
 async def main():

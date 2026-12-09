@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0
+
+Breaking API change: the Python import package is now exclusively `acp_py`.
+Replace `from acp_rs import ...` with `from acp_py import ...`; the old Python
+import is removed and no compatibility alias is installed. The Rust crate keeps
+its `acp_rs` import name. Wheels and source distributions remain CPython 3.10+
+stable-ABI packages for macOS and glibc Linux on x64 and arm64.
+
 ## 0.1.0
 
 Initial public preview of the `acp-local-py` async Python SDK, imported as `acp_rs`.

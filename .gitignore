@@ -6,8 +6,8 @@
 /dist/
 /.mypy_cache/
 __pycache__/
-/python/acp_rs/*.so
-/python/acp_rs/*.pyd
+/python/acp_py/*.so
+/python/acp_py/*.pyd
 *.whl
 *.tgz
 *.crate

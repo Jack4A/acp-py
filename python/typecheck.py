@@ -1,5 +1,5 @@
 """Compile-time example, not executed by mypy."""
-from acp_rs import Agent, Event, Interaction, Json, Reply
+from acp_py import Agent, Event, Interaction, Json, Reply
 
 async def main() -> None:
     async def permission(request: Json) -> bool:

@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from acp_rs import Agent
+from acp_py import Agent
 
 
 async def collect(turn):

@@ -25,7 +25,7 @@ __all__ = [
     "ModelList", "Input", "Json", "ModelDefinition", "ProviderOptions", "SpawnOptions",
     "PermissionDecision", "PermissionHandler", "QuestionHandler", "InteractionHandler",
 ]
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 T = TypeVar("T")
 
 

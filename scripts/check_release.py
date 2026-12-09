@@ -11,7 +11,7 @@ parser.add_argument('--checksums', type=Path)
 args = parser.parse_args()
 rust = re.search(r'^version = "([^"]+)"', (root / 'Cargo.toml').read_text(), re.M).group(1)
 python = re.search(r'^version = "([^"]+)"', (root / 'pyproject.toml').read_text(), re.M).group(1)
-api = re.search(r'^__version__ = "([^"]+)"', (root / 'python/acp_rs/__init__.py').read_text(), re.M).group(1)
+api = re.search(r'^__version__ = "([^"]+)"', (root / 'python/acp_py/__init__.py').read_text(), re.M).group(1)
 name = re.search(r'^name = "([^"]+)"', (root / 'pyproject.toml').read_text(), re.M).group(1)
 tag = os.environ.get('RELEASE_TAG') or f'v{python}'
 if name != 'acp-local-py' or not re.fullmatch(r'v\d+\.\d+\.\d+', tag) or tag != f'v{python}' or len({rust, python, api}) != 1:
