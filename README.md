@@ -2,7 +2,7 @@
 
 Async Python SDK for local coding agents, powered by the shared [`acp-rs`](https://github.com/Jack4A/acp-rs) Rust core. Supports Codex, Claude Code, OpenCode, Gemini, Qwen, Kimi, Copilot, Cursor and custom ACP stdio agents.
 
-The Python distribution is **`acp-py`** and its import package is **`acp_rs`**. It requires CPython 3.10+. The Rust core is pinned to an explicit commit in `Cargo.toml`; this repository contains only the Python and PyO3 layers.
+The Python distribution is **`acp-local-py`** and its import package is **`acp_rs`**. It requires CPython 3.10+. The Rust core is pinned to an explicit commit in `Cargo.toml`; this repository contains only the Python and PyO3 layers.
 
 ## Usage
 
@@ -22,10 +22,10 @@ async def main():
 asyncio.run(main())
 ```
 
-PyPI publication is pending. After publication, install with:
+Install from PyPI with:
 
 ```sh
-python -m pip install acp-py
+python -m pip install acp-local-py
 ```
 
 Installing the SDK does not authenticate agents. Agent runtimes use their existing native login and provider configuration; missing runtimes are prepared on first use unless `offline=True` is set.

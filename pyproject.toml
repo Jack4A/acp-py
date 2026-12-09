@@ -3,7 +3,7 @@ requires = ["maturin>=1.16,<2"]
 build-backend = "maturin"
 
 [project]
-name = "acp-py"
+name = "acp-local-py"
 version = "0.1.0"
 description = "Async Python SDK for local coding agents, powered by the acp-rs Rust core"
 requires-python = ">=3.10"

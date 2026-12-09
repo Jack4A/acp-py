@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-Initial public preview of the `acp-py` async Python SDK, imported as `acp_rs`.
+Initial public preview of the `acp-local-py` async Python SDK, imported as `acp_rs`.
 
 - Agent, Session and Turn APIs with streaming events, native session-ID resume,
   bounded queues, cancellation, compaction and capability-gated steering.

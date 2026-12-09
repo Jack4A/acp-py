@@ -17,8 +17,8 @@ test = false
 doctest = false
 
 [dependencies]
-acp-rs = { git = "https://github.com/Jack4A/acp-rs.git", rev = "9a88179fb17e5185d15f1777b063bea1ea6da6a3", version = "0.1.0" }
-acp-rs-bindings = { git = "https://github.com/Jack4A/acp-rs.git", rev = "9a88179fb17e5185d15f1777b063bea1ea6da6a3", version = "0.1.0" }
+acp-rs = { git = "https://github.com/Jack4A/acp-rs.git", rev = "f2f7c6ec19104eff3e6e6d1d734216c2c1ce0c5d", version = "0.1.0" }
+acp-rs-bindings = { git = "https://github.com/Jack4A/acp-rs.git", rev = "f2f7c6ec19104eff3e6e6d1d734216c2c1ce0c5d", version = "0.1.0" }
 pyo3 = { version = "=0.30.1", features = ["abi3-py310"] }
 pyo3-async-runtimes = { version = "=0.30.0", features = ["tokio-runtime"] }
 serde_json = "1"

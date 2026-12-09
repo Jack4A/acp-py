@@ -21,6 +21,6 @@ asyncio.run(main())
 ```
 
 Requires CPython 3.10+ and agent authentication. Agent runtimes are resolved and
-installed on first use unless `offline=True`. This is development source; PyPI
-publication is pending. The distribution is `acp-py`, imported as `acp_rs`. See [the Python guide](https://github.com/Jack4A/acp-rs/blob/main/docs/python-sdk.md) for source
-installation, resume, permissions, queue, cancellation, and platform coverage.
+installed on first use unless `offline=True`. The distribution is `acp-local-py`,
+imported as `acp_rs`. See [the Python guide](https://github.com/Jack4A/acp-rs/blob/main/docs/python-sdk.md)
+for source installation, resume, permissions, queue, cancellation and platform coverage.
