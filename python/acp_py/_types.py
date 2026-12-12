@@ -42,6 +42,7 @@ class HookStats:
     dropped: int = 0
     timed_out: int = 0
     failed: int = 0
+    skipped_updates: int = 0
 
 
 @dataclass(frozen=True)
@@ -57,33 +58,60 @@ class ToolRecord:
     content: list[Json]
     duration_ms: int | None
     title: str | None = None
+    truncated: bool = False
 
     @classmethod
     def _from_native(cls, raw: Json) -> ToolRecord:
         return cls(raw["sessionId"], raw["turnId"], raw["toolCallId"], raw["name"],
                    raw["kind"], raw["status"], raw["input"], raw["output"],
-                   raw["content"], raw["durationMs"], raw.get("title"))
+                   raw["content"], raw["durationMs"], raw.get("title"), raw["truncated"])
 
 
 ToolHandler = Callable[[ToolRecord], Union[None, Awaitable[None]]]
 _Handler = TypeVar("_Handler", bound=ToolHandler)
 
 
+PromptHandler = Callable[[list[Json]], Union[Input, None, Awaitable[Input | None]]]
+_Prompt = TypeVar("_Prompt", bound=PromptHandler)
+
+
 class Hooks:
-    """Per-agent tool observers. Register one sync or async handler per phase."""
-    def __init__(self) -> None:
-        self._handlers: dict[str, ToolHandler] = {}
+    """Observers run in registration order. Each event uses a snapshot of the list."""
+    def __init__(self, *, run_sync_in_thread: bool = False) -> None:
+        self.run_sync_in_thread = run_sync_in_thread
+        self._handlers: dict[str, list[tuple[str | None, ToolHandler]]] = {"started": [], "finished": []}
+        self._prompt: PromptHandler | None = None
+
+    def before_prompt(self, handler: _Prompt) -> _Prompt:
+        if not callable(handler):
+            raise TypeError("before_prompt requires a callable")
+        self._prompt = handler
+        return handler
+
+    def on(self, phase: Literal["started", "finished"], *, name: str | None = None) -> Callable[[_Handler], _Handler]:
+        if phase not in self._handlers:
+            raise ValueError("unknown tool phase")
+        def register(handler: _Handler) -> _Handler:
+            if not callable(handler):
+                raise TypeError("tool handler must be callable")
+            self._handlers[phase].append((name, handler))
+            return handler
+        return register
+
+    def remove(self, handler: ToolHandler) -> None:
+        for observers in self._handlers.values():
+            observers[:] = [item for item in observers if item[1] is not handler]
 
     def tool_started(self, handler: _Handler) -> _Handler:
         if not callable(handler):
             raise TypeError("tool_started requires a callable")
-        self._handlers["started"] = handler
+        self._handlers["started"].append((None, handler))
         return handler
 
     def tool_finished(self, handler: _Handler) -> _Handler:
         if not callable(handler):
             raise TypeError("tool_finished requires a callable")
-        self._handlers["finished"] = handler
+        self._handlers["finished"].append((None, handler))
         return handler
 
 
@@ -91,6 +119,9 @@ class SpawnOptions(TypedDict, total=False):
     hooks: Hooks
     hook_timeout_ms: int
     hook_capacity: int
+    max_tool_calls: int
+    max_tool_bytes: int
+    redact_tools: bool
     agent: str
     executable: str
     args: list[str]

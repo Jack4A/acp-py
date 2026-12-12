@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import json
 import os
 import re
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from types import TracebackType
 from typing import Any, TypeVar, cast
 
@@ -60,20 +61,23 @@ def _sync(fn: Callable[[], T]) -> T:
 async def _finish(awaitable: Awaitable[T]) -> T:
     """Finish cleanup even when the caller receives repeated task cancellations."""
     task = asyncio.ensure_future(awaitable)
-    while True:
+    while not task.done():
         try:
-            return await asyncio.shield(task)
+            await asyncio.wait({task})
         except asyncio.CancelledError:
-            if task.done():
-                return task.result()
+            continue
+    return task.result()
 
 
-async def _owned(awaitable: Awaitable[T], cleanup: Callable[[T], Awaitable[Any]]) -> T:
-    # A cancelled factory must not lose a just-created process/session/turn.
+async def _owned(awaitable: Awaitable[T], cleanup: Callable[[T], Awaitable[Any]],
+                 cancel_pending: Callable[[], None] | None = None) -> T:
     task = asyncio.ensure_future(_await(awaitable))
     try:
-        return await asyncio.shield(task)
+        await asyncio.wait({task})  # Keep ownership of the result even on cancellation.
+        return task.result()
     except asyncio.CancelledError:
+        if cancel_pending is not None:
+            cancel_pending()
         try:
             handle = await _finish(task)
             await _finish(cleanup(handle))
@@ -127,6 +131,7 @@ def _event(raw: Json) -> Event:
 
 # Only SDK options are renamed. Native ACP payloads and environment keys are untouched.
 _OPTION_NAMES = {
+    "max_tool_calls": "maxToolCalls", "max_tool_bytes": "maxToolBytes", "redact_tools": "redactTools",
     "hook_timeout_ms": "hookTimeoutMs", "hook_capacity": "hookCapacity",
     "thinking_effort": "thinkingEffort", "approval_mode": "approvalMode",
     "allow_url_elicitation": "allowUrlElicitation", "context_window": "contextWindow",
@@ -150,6 +155,17 @@ def _session_options(cwd: str | os.PathLike[str] | None, model: str | None,
             "meta": meta}.items() if v is not None}
 
 
+class _Lifecycle(AsyncIterator[Json]):
+    def __init__(self, stream: _native.NativeLifecycle):
+        self._stream = stream
+
+    async def __anext__(self) -> Json:
+        event = await _await(self._stream.next())
+        if event is None:
+            raise StopAsyncIteration
+        return event
+
+
 class Agent:
     """One native agent connection; use an async context or call shutdown()."""
     def __init__(self, handle: _native.NativeAgent):
@@ -162,6 +178,7 @@ class Agent:
                     models: list[ModelDefinition] | None = None, provider: ProviderOptions | None = None,
                     thinking_effort: str | None = None, mode: str | None = None,
                     approval_mode: str | None = None, allow_url_elicitation: bool = False,
+                    max_tool_calls: int = 1024, max_tool_bytes: int = 4194304, redact_tools: bool = False,
                     hooks: Hooks | None = None, hook_timeout_ms: int = 5000, hook_capacity: int = 256,
                     on_interaction: InteractionHandler | None = None,
                     on_permission: PermissionHandler | None = None,
@@ -172,11 +189,33 @@ class Agent:
         async def observe(raw: Json) -> None:
             if hooks is None:
                 return
-            observer = hooks._handlers.get(raw["phase"])
-            if observer is not None:
-                result = observer(ToolRecord._from_native(raw["tool"]))
-                if inspect.isawaitable(result):
-                    await result
+            handlers = tuple(hooks._handlers[raw["phase"]])
+            failure = None
+            for name, observer in handlers:
+                if name is not None and name != raw["tool"]["name"]:
+                    continue
+                tool = ToolRecord._from_native(copy.deepcopy(raw["tool"]) if len(handlers) > 1 else raw["tool"])
+                try:
+                    if hooks.run_sync_in_thread and not inspect.iscoroutinefunction(observer):
+                        result = await asyncio.to_thread(observer, tool)
+                    else:
+                        result = observer(tool)
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception as exc:
+                    failure = failure or exc
+            if failure is not None:
+                raise failure
+
+        async def filter_prompt(blocks: list[Json]) -> Input | None:
+            assert hooks is not None and hooks._prompt is not None
+            if hooks.run_sync_in_thread and not inspect.iscoroutinefunction(hooks._prompt):
+                answer = await asyncio.to_thread(hooks._prompt, blocks)
+            else:
+                answer = hooks._prompt(blocks)
+            if inspect.isawaitable(answer):
+                return await answer
+            return answer
 
         for handler in (on_interaction, on_permission, on_question):
             if handler is not None and not callable(handler):
@@ -201,11 +240,13 @@ class Agent:
             "offline": offline, "model": model, "models": models, "provider": provider,
             "thinking_effort": thinking_effort, "mode": mode, "approval_mode": approval_mode,
             "allow_url_elicitation": allow_url_elicitation,
+            "max_tool_calls": max_tool_calls, "max_tool_bytes": max_tool_bytes, "redact_tools": redact_tools,
             "hook_timeout_ms": hook_timeout_ms, "hook_capacity": hook_capacity,
         }.items() if v is not None})
         handler = callback if any(h is not None for h in (on_interaction, on_permission, on_question)) else None
-        tool_callback = observe if hooks is not None else None
-        handle = await _owned(_sync(lambda: _native.spawn_agent(config, handler, tool_callback)),
+        tool_callback = observe if hooks is not None and any(hooks._handlers.values()) else None
+        prompt_callback = filter_prompt if hooks is not None and hooks._prompt is not None else None
+        handle = await _owned(_sync(lambda: _native.spawn_agent(config, handler, tool_callback, prompt_callback)),
                               lambda h: asyncio.to_thread(h.shutdown_blocking))
         return cls(handle)
 
@@ -258,8 +299,12 @@ class Agent:
         return cast(Json, _sync(lambda: self._native.get("info")))
 
     @property
-    def capabilities(self) -> dict[str, bool]:
-        return cast(dict[str, bool], _sync(lambda: self._native.get("capabilities")))
+    def capabilities(self) -> dict[str, bool | None]:
+        return cast(dict[str, bool | None], _sync(lambda: self._native.get("capabilities")))
+
+    def lifecycle(self) -> AsyncIterator[Json]:
+        """Subscribe immediately to this connection's session and turn events."""
+        return _Lifecycle(self._native.lifecycle())
 
     @property
     def authentication(self) -> State:
@@ -372,19 +417,19 @@ class Session:
     def pending_interactions(self) -> list[Interaction]:
         return [_interaction(item) for item in _sync(lambda: self._native.get("pendingInteractions"))]
 
-    async def start(self, input: Input) -> Turn:
-        return Turn(await _owned(_sync(lambda: self._native.start(input, False)), lambda h: _stop(h)))
+    async def _open_turn(self, create: Callable[[_native.PendingTurn], Awaitable[_native.NativeTurn]]) -> Turn:
+        pending = _native.PendingTurn()
+        return Turn(await _owned(_sync(lambda: create(pending)), _stop, pending.cancel))
 
-    async def enqueue(self, input: Input) -> Turn:
-        return Turn(await _owned(_sync(lambda: self._native.start(input, True)), lambda h: _stop(h)))
+    async def start(self, input: Input, *, collect_tools: bool = False) -> Turn:
+        return await self._open_turn(lambda pending: self._native.start(input, False, collect_tools, pending))
+
+    async def enqueue(self, input: Input, *, collect_tools: bool = False) -> Turn:
+        return await self._open_turn(lambda pending: self._native.start(input, True, collect_tools, pending))
 
     async def prompt(self, input: Input, *, collect_tools: bool = False) -> Reply:
         """Collect tool snapshots in first-seen order when requested."""
-        if collect_tools:
-            handle = await _owned(_sync(lambda: self._native.start(input, False, True)), _stop)
-            turn = Turn(handle)
-        else:
-            turn = await self.start(input)
+        turn = await self.start(input, collect_tools=collect_tools)
         try:
             # This turn is private to prompt(), so no other reader needs buffered events.
             chunks: list[str] = []
@@ -395,7 +440,7 @@ class Session:
             result = await turn.result()
             if result.status == "not_started":
                 raise SdkError(result.reason or "Turn did not start", "NotStarted")
-            tools = [ToolRecord._from_native(item) for item in turn._native.tool_calls()] if collect_tools else []
+            tools = turn.tool_calls if collect_tools else []
             return Reply("".join(chunks), result.stop_reason or "", result.response or {}, tools, turn.hook_stats)
         except BaseException:
             try:
@@ -405,10 +450,10 @@ class Session:
             raise
 
     async def compact(self) -> Turn:
-        return Turn(await _owned(_sync(self._native.compact), lambda h: _stop(h)))
+        return await self._open_turn(self._native.compact)
 
     async def command(self, name: str, args: str = "") -> Turn:
-        return Turn(await _owned(_sync(lambda: self._native.command(name, args)), lambda h: _stop(h)))
+        return await self._open_turn(lambda pending: self._native.command(name, args, pending))
 
     async def set_model(self, id: str) -> None:
         await _await(self._native.configure("model", "", id))
@@ -468,9 +513,14 @@ class Turn:
         return _state(_sync(self._native.state))
 
     @property
+    def tool_calls(self) -> list[ToolRecord]:
+        """Current snapshot in first-seen order when collection was enabled."""
+        return [ToolRecord._from_native(item) for item in _sync(self._native.tool_calls)]
+
+    @property
     def hook_stats(self) -> HookStats:
         raw = self._native.hook_stats()
-        return HookStats(raw["dropped"], raw["timedOut"], raw["failed"])
+        return HookStats(raw["dropped"], raw["timedOut"], raw["failed"], raw.get("skippedUpdates", 0))
 
     async def result(self) -> Outcome:
         return _outcome(await _await(self._native.result()))

@@ -15,11 +15,11 @@ async def main() -> None:
         session = await agent.session(queue_capacity=3)
         reply: Reply = await session.prompt('Inspect this repository', collect_tools=True)
         print(reply.text)
-        async with await session.start('Summarize findings') as turn:
+        async with await session.start('Summarize findings', collect_tools=True) as turn:
             async for event in turn:
                 typed: Event = event
                 print(typed.text)
-            print((await turn.result()).status)
+            print((await turn.result()).status, turn.tool_calls)
         restored = await agent.resume(session.id)
         await restored.set_model('model-id')
         print(restored.settings.model)

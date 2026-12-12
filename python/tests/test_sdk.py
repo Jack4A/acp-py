@@ -80,6 +80,167 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply.tool_calls[0].content[0]["type"], "diff")
         self.assertEqual(seen[-1], ("finish", reply.tool_calls[0].turn_id, "inspect"))
 
+    async def test_filters_composition_removal_and_privacy(self):
+        hooks = Hooks()
+        seen = []
+
+        @hooks.before_prompt
+        async def transform(blocks):
+            text = blocks[0]["text"]
+            return None if text == "deny" else text.strip()
+
+        @hooks.on("finished", name="read_file")
+        def matched(tool):
+            seen.append(tool)
+
+        @hooks.tool_finished
+        def every(tool):
+            seen.append(tool)
+
+        session = await (await self.agent(hooks=hooks, redact_tools=True)).session()
+        with self.assertRaises(SdkError) as error:
+            await session.enqueue("deny")
+        self.assertEqual(error.exception.code, "PromptRejected")
+        reply = await session.prompt(" tools ", collect_tools=True)
+        self.assertEqual([t.tool_call_id for t in seen], ["b", "a", "a"])
+        for tool in seen + reply.tool_calls:
+            self.assertIsNone(tool.input)
+            self.assertIsNone(tool.title)
+            self.assertIsNone(tool.output)
+            self.assertEqual(tool.content, [])
+        hooks.remove(matched)
+        seen.clear()
+        await session.prompt("tools")
+        self.assertEqual(len(seen), 2)
+
+    async def test_cancel_during_filter_prevents_admission(self):
+        loop = asyncio.get_running_loop()
+        errors = []
+        self.addCleanup(loop.set_exception_handler, loop.get_exception_handler())
+        loop.set_exception_handler(lambda _, context: errors.append(context))
+        hooks = Hooks()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        @hooks.before_prompt
+        async def block(blocks):
+            entered.set()
+            await release.wait()
+            return blocks
+
+        agent = await self.agent(hooks=hooks)
+        session = await agent.session()
+        events = agent.lifecycle()
+        for create in (lambda: session.prompt("remember cancelled"),
+                       lambda: session.enqueue("remember queued"),
+                       session.compact, lambda: session.command("compact")):
+            entered.clear()
+            task = asyncio.create_task(create())
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                task.cancel()
+                done, _ = await asyncio.wait({task}, timeout=1)
+                self.assertIn(task, done, "cancellation must not wait for filter completion")
+                self.assertTrue(task.cancelled())
+            finally:
+                release.set()
+                await asyncio.gather(task, return_exceptions=True)
+                await asyncio.sleep(0)
+                release.clear()
+        release.set()
+        self.assertEqual((await session.prompt("recall")).text, "")
+        await agent.shutdown()
+        self.assertEqual([item["type"] async for item in events],
+                         ["agent_ready", "turn_started", "turn_finished", "agent_closed"])
+        self.assertEqual(errors, [])
+
+    async def test_prompt_only_filter_handles_steer_without_tool_delivery(self):
+        hooks = Hooks()
+
+        @hooks.before_prompt
+        def filter_input(blocks):
+            text = blocks[0]["text"]
+            return None if text == "deny" else text.strip()
+
+        session = await (await self.agent(hooks=hooks, hook_capacity=1, max_tool_calls=0)).session()
+        reply = await session.prompt("tools")
+        self.assertEqual(reply.hook_stats.skipped_updates, 0)
+        collected = await session.prompt("tools", collect_tools=True)
+        self.assertEqual(collected.hook_stats.skipped_updates, 6)
+        turn = await session.start("wait")
+        await wait_tool(turn)
+        with self.assertRaises(SdkError) as error:
+            await turn.steer("deny")
+        self.assertEqual(error.exception.code, "PromptRejected")
+        await turn.steer(" accepted ")
+        self.assertEqual((await collect(turn))[0], "accepted")
+
+    async def test_limits_preserve_final_status(self):
+        session = await (await self.agent(max_tool_calls=1, max_tool_bytes=2)).session()
+        reply = await session.prompt("tools", collect_tools=True)
+        self.assertEqual(len(reply.tool_calls), 1)
+        self.assertTrue(reply.tool_calls[0].truncated)
+        self.assertEqual(reply.tool_calls[0].status, "completed")
+        self.assertEqual(reply.hook_stats.skipped_updates, 2)
+
+    async def test_threaded_sync_hook_keeps_loop_responsive(self):
+        import threading
+        gate = threading.Event()
+        main = threading.get_ident()
+        ids = []
+        hooks = Hooks(run_sync_in_thread=True)
+
+        @hooks.tool_started
+        def slow(tool):
+            ids.append(threading.get_ident())
+            gate.wait(2)
+
+        session = await (await self.agent(hooks=hooks, hook_timeout_ms=100)).session()
+        try:
+            reply = await asyncio.wait_for(session.prompt("metadata"), 1)
+            self.assertEqual(reply.hook_stats.timed_out, 1)
+            self.assertEqual(len(ids), 1)
+            self.assertNotEqual(ids[0], main)
+        finally:
+            gate.set()
+
+    async def test_lifecycle_subscribes_before_iteration_and_drains_after_shutdown(self):
+        agent = await self.agent()
+        stream = agent.lifecycle()
+        self.assertIsNone(agent.capabilities["toolEvents"])
+        self.assertIsNone(agent.capabilities["usage"])
+        self.assertFalse(agent.capabilities["toolInterception"])
+        session = await agent.session()
+        await session.prompt("metadata")
+        for key in ("toolEvents", "toolResults", "usage"):
+            self.assertTrue(agent.capabilities[key])
+        await session.close()
+        await agent.shutdown()
+        events = [item async for item in stream]
+        self.assertEqual([item["type"] for item in events], [
+            "agent_ready", "session_started", "turn_started", "usage_updated",
+            "turn_finished", "session_closed", "agent_closed"])
+        self.assertEqual(events[3]["usage"]["used"], 53)
+        self.assertEqual(events[3]["sessionId"], session.id)
+        self.assertEqual(events[3]["turnId"], events[4]["turnId"])
+
+    async def test_streaming_and_queued_history(self):
+        session = await (await self.agent()).session()
+        first = await session.start("wait", collect_tools=True)
+        await wait_tool(first)
+        queued = await session.enqueue([{"type":"text", "text":"tools"}], collect_tools=True)
+        self.assertEqual(queued.tool_calls, [])
+        await first.steer("continue")
+        await first.result()
+        await queued.result()
+        self.assertEqual([x.tool_call_id for x in first.tool_calls], ["wait"])
+        self.assertEqual([x.tool_call_id for x in queued.tool_calls], ["a", "b"])
+        queued.tool_calls[0].input["path"] = "changed"
+        self.assertEqual(queued.tool_calls[0].input["path"], "x")
+        default = await session.start("tools")
+        await default.result()
+        self.assertEqual(default.tool_calls, [])
+
     async def test_hook_limits_and_stats_without_history(self):
         for options in ({"hook_capacity": 0}, {"hook_timeout_ms": 0}):
             with self.assertRaises(SdkError):
@@ -511,8 +672,8 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
         session = await agent.session()
         original = session._native
         class CancelFactory:
-            def start(self, input, queue):
-                future = original.start(input, queue)
+            def start(self, input, queue, collect_tools, pending):
+                future = original.start(input, queue, collect_tools, pending)
                 asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
                 return future
         session._native = CancelFactory()

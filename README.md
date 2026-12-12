@@ -96,13 +96,41 @@ async def inspect_project():
         return reply.tool_calls
 ```
 
-Register one synchronous or asynchronous observer per phase. The default
+Register synchronous or asynchronous observers before spawning the agent.
+They run in registration order. Use `@hooks.on("finished", name="read_file")`
+to match a name and `hooks.remove(handler)` to unsubscribe. The default
 `collect_tools=False` leaves `reply.tool_calls` empty. Collection also works without hooks.
 
 `name` uses the agent's tool name when available and falls back to the display
 `title`. A later title change preserves an explicit name. Missing or null
 updates retain prior input, output and content. An empty content array clears
 previous content.
+
+Both `session.start(text, collect_tools=True)` and
+`session.enqueue(blocks, collect_tools=True)` enable history. Read
+`turn.tool_calls` after `await turn.result()`.
+Use `Hooks(run_sync_in_thread=True)` for thread-safe synchronous observers that
+block on I/O. By default they run on the asyncio loop. Async handlers stay on
+the loop in either mode. Timeout does not stop a running thread.
+
+`@hooks.before_prompt` receives a list of blocks for prompts, queued inputs,
+commands and steering. Return a string or blocks to proceed, or `None` to
+reject. Queued inputs are filtered once. Cancelling a task while its filter
+is pending prevents submission. A filter alone enables no tool observers.
+
+`max_tool_calls` (1024) and `max_tool_bytes` (4 MiB) bound tool history and
+callback data per turn. `hook_stats.skipped_updates` counts notifications
+beyond the ID limit. `truncated` marks omitted fields. `redact_tools=True`
+hides titles, arguments, output and content in hooks and history. Explicit
+names, IDs and raw ACP events remain visible.
+
+`agent.lifecycle()` subscribes immediately. Each subscription starts with
+`agent_ready` on a live connection, observes future session and turn changes,
+and ends with `agent_closed`. Read it concurrently with prompts. A slow reader
+can miss events beyond the 256-event buffer and receives a `Lagged` error.
+For capability checks, `toolEvents`, `toolResults` and `usage` are unknown until observed on the
+connection, including replay. Tool results include structured content or raw
+output. Observation never grants permission to veto execution.
 
 Records follow first appearance within a turn. The SDK merges updates by tool
 call ID. Agents may omit inputs, outputs, or even entire calls. Check `content`

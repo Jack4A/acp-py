@@ -9,7 +9,7 @@ use pyo3::{
 use pyo3_async_runtimes::{TaskLocals, tokio::future_into_py};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 pyo3::create_exception!(_native, NativeError, pyo3::exceptions::PyException);
 fn error(error: acp_rs::Error) -> PyErr {
@@ -112,14 +112,32 @@ fn callback_future(
     })
 }
 #[pyfunction]
-#[pyo3(signature=(options, callback=None, tool_callback=None))]
+#[pyo3(signature=(options, callback=None, tool_callback=None, prompt_callback=None))]
 fn spawn_agent<'py>(
     py: Python<'py>,
     options: Bound<'py, PyAny>,
     callback: Option<Py<PyAny>>,
     tool_callback: Option<Py<PyAny>>,
+    prompt_callback: Option<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let mut builder = common::builder(from_py(&options)?).map_err(error)?;
+    if let Some(callback) = prompt_callback {
+        let callback = Arc::new(callback);
+        let locals = Arc::new(pyo3_async_runtimes::tokio::get_current_locals(py)?);
+        builder = builder.before_prompt(move |blocks| {
+            let callback = callback.clone();
+            let locals = locals.clone();
+            async move {
+                let answer = callback_future(&locals, &callback, common::value(blocks)?)
+                    .map_err(|_| acp_rs::Error::PromptRejected)?
+                    .await
+                    .map_err(|_| acp_rs::Error::PromptRejected)?;
+                let value = Python::attach(|py| from_py(answer.bind(py)))
+                    .map_err(|_| acp_rs::Error::PromptRejected)?;
+                common::filter_result(value)
+            }
+        });
+    }
     if let Some(callback) = tool_callback {
         let callback = Arc::new(callback);
         let locals = Arc::new(pyo3_async_runtimes::tokio::get_current_locals(py)?);
@@ -196,11 +214,31 @@ fn install_agent(py: Python<'_>, name: String, offline: bool) -> PyResult<Bound<
     })
 }
 #[pyclass]
+struct NativeLifecycle {
+    events: Arc<Mutex<acp_rs::LifecycleEvents>>,
+}
+#[pymethods]
+impl NativeLifecycle {
+    fn next<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let events = self.events.clone();
+        future_into_py(py, async move {
+            let event = events.lock().await.next().await.map_err(error)?;
+            output(common::value(event).map_err(error)?)
+        })
+    }
+}
+
+#[pyclass]
 struct NativeAgent {
     inner: Agent,
 }
 #[pymethods]
 impl NativeAgent {
+    fn lifecycle(&self) -> NativeLifecycle {
+        NativeLifecycle {
+            events: Arc::new(Mutex::new(self.inner.lifecycle())),
+        }
+    }
     fn get(&self, py: Python<'_>, field: &str) -> PyResult<Py<PyAny>> {
         to_py(py, common::agent_field(&self.inner, field).map_err(error)?)
     }
@@ -273,6 +311,41 @@ impl NativeAgent {
             .map_err(error)
     }
 }
+// Python shields delivery of a newly created handle so it can always clean it
+// up. Give each factory a separate way to stop while the filter is pending.
+#[pyclass]
+struct PendingTurn {
+    cancelled: Arc<Notify>,
+}
+#[pymethods]
+impl PendingTurn {
+    #[new]
+    fn new() -> Self {
+        Self {
+            cancelled: Arc::new(Notify::new()),
+        }
+    }
+    fn cancel(&self) {
+        self.cancelled.notify_one();
+    }
+}
+impl PendingTurn {
+    fn open<'py>(
+        &self,
+        py: Python<'py>,
+        start: impl Future<Output = acp_rs::Result<Turn>> + Send + 'static,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let cancelled = self.cancelled.clone();
+        future_into_py(py, async move {
+            tokio::select! {
+                biased;
+                _ = cancelled.notified() => Err(error(acp_rs::Error::PromptRejected)),
+                result = start => result.map(NativeTurn::new).map_err(error),
+            }
+        })
+    }
+}
+
 #[pyclass]
 struct NativeSession {
     inner: Session,
@@ -297,13 +370,13 @@ impl NativeSession {
             common::value(self.inner.models().map_err(error)?).map_err(error)?,
         )
     }
-    #[pyo3(signature=(input, queue, collect_tools=false))]
     fn start<'py>(
         &self,
         py: Python<'py>,
         input: Bound<'py, PyAny>,
         queue: bool,
         collect_tools: bool,
+        pending: &PendingTurn,
     ) -> PyResult<Bound<'py, PyAny>> {
         let value = from_py(&input)?;
         let blocks: Vec<acp_rs::schema::ContentBlock> = match value {
@@ -314,36 +387,31 @@ impl NativeSession {
                 .map_err(|e| error(acp_rs::Error::InvalidConfig(e.to_string())))?,
         };
         let session = self.inner.clone();
-        future_into_py(py, async move {
-            let turn = if queue {
+        pending.open(py, async move {
+            if queue && collect_tools {
+                session.enqueue_blocks_with_tools(blocks).await
+            } else if queue {
                 session.enqueue_blocks(blocks).await
             } else if collect_tools {
                 session.start_blocks_with_tools(blocks).await
             } else {
                 session.start_blocks(blocks).await
             }
-            .map_err(error)?;
-            Ok(NativeTurn::new(turn))
         })
     }
-    fn compact<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn compact<'py>(&self, py: Python<'py>, pending: &PendingTurn) -> PyResult<Bound<'py, PyAny>> {
         let session = self.inner.clone();
-        future_into_py(py, async move {
-            Ok(NativeTurn::new(session.compact().await.map_err(error)?))
-        })
+        pending.open(py, async move { session.compact().await })
     }
     fn command<'py>(
         &self,
         py: Python<'py>,
         name: String,
         args: String,
+        pending: &PendingTurn,
     ) -> PyResult<Bound<'py, PyAny>> {
         let session = self.inner.clone();
-        future_into_py(py, async move {
-            Ok(NativeTurn::new(
-                session.command(&name, &args).await.map_err(error)?,
-            ))
-        })
+        pending.open(py, async move { session.command(&name, &args).await })
     }
     fn configure<'py>(
         &self,
@@ -460,7 +528,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(spawn_agent, m)?)?;
     m.add_function(wrap_pyfunction!(agents, m)?)?;
     m.add_function(wrap_pyfunction!(install_agent, m)?)?;
+    m.add_class::<NativeLifecycle>()?;
     m.add_class::<NativeAgent>()?;
+    m.add_class::<PendingTurn>()?;
     m.add_class::<NativeSession>()?;
     m.add_class::<NativeTurn>()?;
     Ok(())
