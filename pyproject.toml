@@ -1,11 +1,11 @@
 [build-system]
-requires = ["maturin>=1.16,<2"]
-build-backend = "maturin"
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "acp-local-py"
 version = "0.2.0"
-description = "Async Python SDK for local coding agents, powered by the acp-rs Rust core"
+description = "Async Python SDK for local coding agents over stdio"
 requires-python = ">=3.10"
 license = "MIT OR Apache-2.0"
 readme = "python/README.md"
@@ -14,7 +14,6 @@ keywords = ["agent", "acp", "codex", "claude", "opencode"]
 classifiers = [
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
-  "Programming Language :: Rust",
   "Framework :: AsyncIO",
   "Typing :: Typed",
 ]
@@ -22,12 +21,12 @@ classifiers = [
 [project.urls]
 Repository = "https://github.com/Jack4A/acp-py"
 
-[tool.maturin]
-manifest-path = "Cargo.toml"
-python-source = "python"
-module-name = "acp_py._native"
-features = ["extension-module"]
-include = [{ path = "python/acp_py/THIRD-PARTY-NOTICES.txt", format = "wheel" }]
+[tool.setuptools]
+package-dir = {"" = "python"}
+packages = ["acp_py", "acp_py.bridge"]
+
+[tool.setuptools.package-data]
+acp_py = ["py.typed", "agents.json", "bridge/*.mjs", "bridge/*.json"]
 
 [tool.mypy]
 python_version = "3.10"

@@ -1,4 +1,4 @@
-"""Binding/lifecycle tests against a deterministic ACP peer, not model benchmarks."""
+"""SDK lifecycle tests against deterministic local agents."""
 import asyncio
 import contextvars
 import os
@@ -29,6 +29,30 @@ async def wait_tool(turn):
 
 
 class SdkTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(os.name == "posix", "fixture uses a Python shebang")
+    async def test_codex_app_server(self):
+        async with await Agent.codex(executable=str(FIXTURE.with_name("native.py")),
+                                     env={"NATIVE_FIXTURE": "codex"}, offline=True,
+                                     on_permission=lambda _: True) as agent:
+            session = await agent.session()
+            self.assertEqual(session.models.current, "one")
+            await session.set_thinking_effort("high")
+            self.assertEqual(session.settings.thinking_effort.current, "high")
+            self.assertEqual((await session.prompt("permission")).text, "allowed")
+            turn = await session.start("wait", collect_tools=True)
+            await wait_tool(turn)
+            await turn.steer("injected")
+            self.assertEqual((await collect(turn))[0], "injected")
+            self.assertEqual(turn.tool_calls[0].kind, "execute")
+            next_turn = await session.start("wait")
+            await turn.cancel()
+            await wait_tool(next_turn)
+            await next_turn.cancel()
+            self.assertEqual((await next_turn.result()).status, "cancelled")
+            await session.close()
+            restored = await agent.resume(session.id)
+            self.assertEqual((await restored.prompt("again")).text, "again")
+
     async def test_negotiated_tool_decisions(self):
         hooks = Hooks(run_sync_in_thread=True)
         calls = []
@@ -70,7 +94,12 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
             if text == "empty":
                 return None
             if text == "slow":
-                await asyncio.sleep(0.5)
+                try:
+                    await asyncio.sleep(0.5)
+                except asyncio.CancelledError:
+                    return {"action": "continue"}  # A late answer must be ignored.
+            if text == "cancelled":
+                raise asyncio.CancelledError()
             return {"action": "continue"}
 
         @hooks.after_tool
@@ -82,7 +111,7 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
         async with await Agent.command(sys.executable, args=[str(FIXTURE.with_name("tool_agent.py"))],
                                        hooks=hooks, hook_timeout_ms=150) as agent:
             session = await agent.session()
-            for text in ["invalid", "error", "empty", "slow"]:
+            for text in ["invalid", "error", "empty", "slow", "stale", "cancelled"]:
                 self.assertTrue((await session.prompt(text)).text.startswith("denied:Tool hook failed"))
             self.assertEqual((await session.prompt("bad-output")).text, "stopped")
             self.assertEqual((await session.prompt("next")).text, "echo:next")
@@ -506,8 +535,8 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
             def next_events(self):
                 self.reads += 1
                 return self.native.next_events()
-        native = CountReads(turn._native)
-        turn._native = native
+        native = CountReads(turn._handle)
+        turn._handle = native
         _, events, _ = await collect(turn)
         self.assertEqual([e.text for e in events if e.text is not None],
                          [str(i) for i in range(120)] + ['burst'])
@@ -658,7 +687,7 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await task
         self.assertEqual(turn.state.status, 'submitted')
-        # Rust cancellation runs asynchronously; yield until the reader lock drops.
+        # Cancelling a reader leaves the active turn available for steering.
         for _ in range(100):
             try:
                 await turn.steer('continue')
@@ -686,28 +715,28 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
         session = await agent.session()
         turn = await session.start('burst')
         await turn.result()
-        original = turn._native
+        original = turn._handle
         observer = None
         class CancelAtDelivery:
             def next_events(self):
                 future = original.next_events()
                 future.add_done_callback(lambda _: observer.cancel())
                 return future
-        turn._native = CancelAtDelivery()
+        turn._handle = CancelAtDelivery()
         observer = asyncio.create_task(turn.next_event())
         with self.assertRaises(asyncio.CancelledError):
             await observer
-        turn._native = original
+        turn._handle = original
         _, events, result = await collect(turn)
         self.assertEqual([event.text for event in events if event.text is not None],
                          [str(i) for i in range(120)] + ['burst'])
         self.assertEqual(events[-1].type, 'finished')
         self.assertEqual(result.status, 'completed')
 
-    async def test_properties_request_only_their_own_native_field(self):
+    async def test_properties_request_only_their_own_field(self):
         agent = await self.agent(env={'ACP_TEST_SETTINGS': '1'})
         session = await agent.session()
-        original = session._native
+        original = session._handle
         fields = []
         class FieldsOnly:
             def get(self, field):
@@ -715,31 +744,38 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
                 return original.get(field)
             def snapshot(self):
                 raise AssertionError('unexpected full snapshot')
-        session._native = FieldsOnly()
+        session._handle = FieldsOnly()
         self.assertEqual(session.state.status, 'idle')
         self.assertEqual(fields, ['state'])
         self.assertEqual(session.queue, [])
         self.assertIsNone(session.usage)
         self.assertEqual(session.settings.model.current, 'one')
         self.assertEqual(fields, ['state', 'queue', 'usage', 'settings'])
-        session._native = original
+        session._handle = original
 
     async def test_cancel_factory_cleans_created_handle(self):
         # Force cancellation just after native start() creates the awaitable.
         agent = await self.agent()
         session = await agent.session()
-        original = session._native
+        original = session._handle
         class CancelFactory:
             def start(self, input, queue, collect_tools, pending):
                 future = original.start(input, queue, collect_tools, pending)
                 asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
                 return future
-        session._native = CancelFactory()
+        session._handle = CancelFactory()
         with self.assertRaises(asyncio.CancelledError):
             await session.start('wait')
-        session._native = original
+        session._handle = original
         self.assertEqual(session.state.status, 'idle')
         self.assertEqual((await session.prompt('after factory cancellation')).text, 'after factory cancellation')
+
+    async def test_setting_confirmation_on_either_side_of_the_response(self):
+        for timing in ("before", "after"):
+            agent = await self.agent(env={"ACP_TEST_SETTINGS": "1", "ACP_TEST_CONFIG_NOTIFY": timing})
+            session = await agent.session()
+            await session.set_model("two")
+            self.assertEqual(session.models.current, "two")
 
     async def test_settings_models_and_unsupported_registration(self):
         agent = await self.agent(env={'ACP_TEST_SETTINGS': 'grouped'}, model='two',

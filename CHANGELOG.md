@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Implement the stdio transport, sessions, presets and hooks in Python with asyncio.
+- Build one `py3-none-any` wheel and a source archive with setuptools. The public import remains `acp_py`.
+
 ## 0.2.0
 
 Breaking API change: the Python import package is now exclusively `acp_py`.

@@ -1,17 +1,17 @@
 # acp-local-py
 
-An async Python SDK sharing the acp-rs Rust core with Rust and Node.js. Supports
+A standalone asyncio SDK for local coding agents. The pure Python wheel supports
 Codex app-server, the official Claude Agent SDK, and native ACP agents including
-OpenCode. No Python ACP dependency, CLI wrapper, or extra HTTP service.
+OpenCode. OpenCode and Codex run directly as local processes. Claude needs Node.js and npm for its official SDK.
 
 ## Install CPython 3.10+
 
 ```sh
-python -m pip install acp-local-py==0.2.0
+python -m pip install acp-local-py
 ```
 
 **0.2.0 uses only `acp_py`.** The previous Python `acp_rs` import was removed;
-replace it with `from acp_py import Agent`. Rust still uses `acp_rs`.
+replace it with `from acp_py import Agent`.
 
 ## Quick start
 

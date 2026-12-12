@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish the current verified version to PyPI after all platform checks pass
+        description: Publish the current verified version to PyPI after package checks pass
         type: boolean
         default: false
   push:
@@ -11,68 +11,26 @@ on:
 permissions:
   contents: read
 jobs:
-  native:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-22.04
-            platform: linux-x64
-            python-compat: manylinux_2_35
-          - os: ubuntu-24.04-arm
-            platform: linux-arm64
-            python-compat: manylinux_2_39
-          - os: macos-15
-            platform: darwin-arm64
-            python-compat: pypi
-          - os: macos-15-intel
-            platform: darwin-x64
-            python-compat: pypi
-    runs-on: ${{ matrix.os }}
+  package:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Verify release version
-        env:
-          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-        run: python3 scripts/check_release.py
-      - run: cargo fetch --locked
-      - run: python -m pip install 'maturin==1.16.0' mypy twine
-      - run: python scripts/binding_notices.py acp-rs-python python/acp_py/THIRD-PARTY-NOTICES.txt
-      - run: maturin build --release --locked --compatibility ${{ matrix.python-compat }} --out dist
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install build twine mypy
+      - run: python -m build
       - run: python -m pip install --no-deps dist/*.whl
       - run: python -m unittest discover -s python/tests -v
       - run: python -m mypy
-      - uses: actions/upload-artifact@v4
-        with:
-          name: python-${{ matrix.platform }}
-          path: dist/*.whl
-  package:
-    needs: native
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: python-*
-          merge-multiple: true
-          path: dist
-      - run: python -m pip install 'maturin==1.16.0' twine
-      - run: cargo fetch --locked
-      - run: maturin sdist --out dist
+      - run: python -m twine check dist/*.whl dist/*.tar.gz
       - name: Verify packages and checksums
         env:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-        run: |
-          python3 scripts/check_release.py --checksums dist
-          python -m twine check dist/*.whl dist/*.tar.gz
+        run: python3 scripts/check_release.py --checksums dist
       - uses: actions/upload-artifact@v4
         with:
           name: python-registry-packages
@@ -106,8 +64,13 @@ jobs:
         with:
           name: python-registry-packages
           path: dist
+      - uses: actions/checkout@v6
+        with:
+          path: source
+          persist-credentials: false
       - name: Attach Python packages to GitHub Release
         env:
+          GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
-        run: gh release create "$RELEASE_TAG" dist/* --verify-tag --title "$RELEASE_TAG" --notes-file CHANGELOG.md
+        run: gh release create "$RELEASE_TAG" dist/* --verify-tag --title "$RELEASE_TAG" --notes-file source/CHANGELOG.md

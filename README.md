@@ -1,43 +1,21 @@
 # acp-py
 
-Async Python SDK for local coding agents, powered by the shared [`acp-rs`](https://github.com/Jack4A/acp-rs) Rust core. Supports Codex, Claude Code, OpenCode, Gemini, Qwen, Kimi, Copilot, Cursor and custom ACP stdio agents.
+Async Python SDK for local coding agents. Supports Codex, Claude Code, OpenCode, Gemini, Qwen, Kimi, Copilot, Cursor and custom ACP stdio agents.
 
-- **Install from PyPI:** `acp-local-py`
-- **Import in Python:** `acp_py`
-- **Current version:** 0.2.0
-- **Requires:** CPython 3.10+
-- **Online guide:** <https://jack4a.github.io/acp-rs/>
+This checkout implements process management, ACP, session state and hooks in Python using `asyncio`. The wheel is pure Python and has no runtime package dependencies. Building and using it requires neither a Rust toolchain nor either sibling repository.
 
-## Install
+## Install from this checkout
+
+Use Python 3.10 or newer. Install from source to get the standalone implementation.
 
 ```sh
-python -m pip install acp-local-py==0.2.0
-```
-
-Verify the installation without starting an Agent:
-
-```sh
+python -m pip install .
 python -c "import acp_py; print(acp_py.__version__)"
-# 0.2.0
 ```
 
-Prebuilt abi3 wheels cover macOS and glibc Linux on x64/arm64. Installing a matching wheel does not require Rust, maturin or compilation.
+The distribution name is `acp-local-py`. Applications upgrading from 0.1.0 should replace `from acp_rs import Agent` with `from acp_py import Agent`.
 
-### Upgrading from 0.1.0 to 0.2.0
-
-Python 0.2.0 intentionally **removes the old `acp_rs` import**. There is no compatibility alias. Update application code and type-check fixtures:
-
-```python
-# Before (0.1.0): from acp_rs import Agent
-# Now (0.2.0):
-from acp_py import Agent
-```
-
-Rust is unchanged and still uses `use acp_rs::Agent;`. To upgrade:
-
-```sh
-python -m pip install --upgrade acp-local-py
-```
+The SDK communicates with a local agent over stdio. Codex uses its app-server protocol. Claude uses the official Claude Agent SDK through the bundled JavaScript bridge and needs Node.js and npm. Other installed ACP executables can run directly. Automatic installation of npm-based agents also needs Node.js and npm. Set `offline=True` to restrict setup to installed and cached tools.
 
 ## Quick start
 
@@ -60,7 +38,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Replace `Agent.codex()` with `Agent.claude()`, `opencode()`, `gemini()`, `qwen()`, `kimi()`, `copilot()` or `cursor()` as needed. The selected native Agent must be installed and logged in or have a provider configured. Missing runtimes are prepared on first use unless `offline=True`; installing this Python package does not authenticate an Agent.
+Replace `Agent.codex()` with `Agent.claude()`, `opencode()`, `gemini()`, `qwen()`, `kimi()`, `copilot()` or `cursor()` as needed. Configure authentication or a provider in the selected agent before using a live model.
 
 Useful next steps in the [online guide](https://jack4a.github.io/acp-rs/):
 
@@ -197,31 +175,24 @@ is independent of this queue.
 
 ## Source development
 
-Requirements: Rust 1.88+, CPython 3.10+ and maturin 1.16+. Cargo fetches the pinned Rust core from GitHub. You can build this repository on its own.
-
 ```sh
-python3.12 -m venv .venv
+python -m venv .venv
 . .venv/bin/activate
-python -m pip install 'maturin>=1.16,<2' mypy
-maturin develop --release --locked
+python -m pip install -e . build mypy twine
 python -m unittest discover -s python/tests -v
 python -m mypy
+python -m build
+python scripts/check_release.py --checksums dist
+python -m twine check dist/*.whl dist/*.tar.gz
 ```
 
-Build standalone artifacts with:
-
-```sh
-maturin build --release --locked --out dist
-maturin sdist --out dist
-```
-
-Source builds require network access to Cargo dependencies. The deterministic tests use `tests/support/agent.py` and do not call real models. Opt-in real-agent checks are in `python/verify_real.py` and `python/verify_controls.py` and require separately configured credentials.
+The test suite uses local subprocess fixtures. To verify the Claude bridge against a loopback Messages API, first cache the official SDK and run `python scripts/verify_claude_hooks.py`. Live model checks in `python/verify_real.py` are opt-in.
 
 ## Documentation
 
 - [Online SDK guide](https://jack4a.github.io/acp-rs/)
 - [Complete Markdown guide](https://github.com/Jack4A/acp-rs/blob/main/docs/sdk-guide.md)
 - [Python SDK notes and API controls](https://github.com/Jack4A/acp-rs/blob/main/docs/python-sdk.md)
-- [Rust core](https://github.com/Jack4A/acp-rs) — Rust imports remain `acp_rs`.
+- [Rust SDK](https://github.com/Jack4A/acp-rs) — Rust imports remain `acp_rs`.
 
 Licensed under MIT OR Apache-2.0.

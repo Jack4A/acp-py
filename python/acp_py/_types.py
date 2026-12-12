@@ -61,7 +61,7 @@ class ToolRecord:
     truncated: bool = False
 
     @classmethod
-    def _from_native(cls, raw: Json) -> ToolRecord:
+    def _from_record(cls, raw: Json) -> ToolRecord:
         return cls(raw["sessionId"], raw["turnId"], raw["toolCallId"], raw["name"],
                    raw["kind"], raw["status"], raw["input"], raw["output"],
                    raw["content"], raw["durationMs"], raw.get("title"), raw["truncated"])

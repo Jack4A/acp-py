@@ -4,27 +4,29 @@ import hashlib
 from pathlib import Path
 import os
 import re
+import zipfile
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--checksums', type=Path)
 args = parser.parse_args()
-rust = re.search(r'^version = "([^"]+)"', (root / 'Cargo.toml').read_text(), re.M).group(1)
 python = re.search(r'^version = "([^"]+)"', (root / 'pyproject.toml').read_text(), re.M).group(1)
 api = re.search(r'^__version__ = "([^"]+)"', (root / 'python/acp_py/__init__.py').read_text(), re.M).group(1)
 name = re.search(r'^name = "([^"]+)"', (root / 'pyproject.toml').read_text(), re.M).group(1)
 tag = os.environ.get('RELEASE_TAG') or f'v{python}'
-if name != 'acp-local-py' or not re.fullmatch(r'v\d+\.\d+\.\d+', tag) or tag != f'v{python}' or len({rust, python, api}) != 1:
-    raise SystemExit('Release tag, native crate, Python package and Python API must have the same X.Y.Z version')
+if name != 'acp-local-py' or not re.fullmatch(r'v\d+\.\d+\.\d+', tag) or tag != f'v{python}' or len({python, api}) != 1:
+    raise SystemExit('Release tag, Python package and Python API must have the same X.Y.Z version')
 if args.checksums:
     actual = {p.name for p in args.checksums.iterdir() if p.is_file() and p.name != 'SHA256SUMS'}
-    wheels = {name for name in actual if name.endswith('.whl')}
-    expected = {f'acp_local_py-{python}.tar.gz'} | wheels
-    for platform, arch in [('macosx', 'arm64'), ('macosx', 'x86_64'), ('manylinux', 'x86_64'), ('manylinux', 'aarch64')]:
-        if sum(platform in name and name.endswith(f'_{arch}.whl') for name in wheels) != 1:
-            raise SystemExit(f'Expected exactly one {platform}/{arch} wheel')
-    if len(wheels) != 4 or not all(name.startswith(f'acp_local_py-{python}-cp310-abi3-') for name in wheels):
-        raise SystemExit('Expected four cp310-abi3 acp-local-py wheels for the release version')
+    wheel = f'acp_local_py-{python}-py3-none-any.whl'
+    expected = {f'acp_local_py-{python}.tar.gz', wheel}
+    with zipfile.ZipFile(args.checksums / wheel) as package:
+        names = set(package.namelist())
+        required = {'acp_py/' + file for file in (
+            '__init__.py', 'py.typed', '_runtime.py', '_rpc.py', '_providers.py', '_tools.py', '_codex.py',
+            'agents.json', 'bridge/claude.mjs', 'bridge/package.json', 'bridge/package-lock.json')}
+        if not required <= names or any(n.endswith(('.so', '.pyd', '.dll', '.node', '.dylib')) for n in names):
+            raise SystemExit(f'Invalid pure Python wheel, missing files {sorted(required - names)}')
     if actual != expected:
         raise SystemExit(f'Unexpected release assets: {sorted(actual ^ expected)}')
     lines = [f'{hashlib.sha256((args.checksums / name).read_bytes()).hexdigest()}  {name}\n' for name in sorted(expected)]

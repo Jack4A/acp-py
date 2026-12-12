@@ -1,10 +1,9 @@
-"""Async local-agent SDK. Native execution is shared with the Rust and Node SDKs."""
+"""Async local-agent SDK. The connection and callbacks run on the asyncio event loop."""
 from __future__ import annotations
 
 import asyncio
 import copy
 import inspect
-import json
 import os
 import re
 from collections import deque
@@ -12,7 +11,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from types import TracebackType
 from typing import Any, TypeVar, cast
 
-from . import _native
+from . import _providers, _runtime
+from ._rpc import SdkError as SdkError
 from ._types import (
     ToolRequest, BeforeToolDecision, AfterToolDecision, BeforeToolHandler, AfterToolHandler,
     Event, Hooks, HookStats, ToolRecord, Input, Interaction, InteractionEvent, InteractionHandler, Json,
@@ -32,34 +32,6 @@ __version__ = "0.2.0"
 T = TypeVar("T")
 
 
-class SdkError(Exception):
-    def __init__(self, message: str, code: str, details: Any = None):
-        super().__init__(message)
-        self.code = code
-        self.details = details
-
-
-def _error(error: _native.NativeError) -> SdkError:
-    payload = json.loads(str(error))
-    native = payload["native"]
-    code = native if isinstance(native, str) else next(iter(native))
-    return SdkError(payload["message"], code, native)
-
-
-async def _await(awaitable: Awaitable[T]) -> T:
-    try:
-        return await awaitable
-    except _native.NativeError as error:
-        raise _error(error) from error
-
-
-def _sync(fn: Callable[[], T]) -> T:
-    try:
-        return fn()
-    except _native.NativeError as error:
-        raise _error(error) from error
-
-
 async def _finish(awaitable: Awaitable[T]) -> T:
     """Finish cleanup even when the caller receives repeated task cancellations."""
     task = asyncio.ensure_future(awaitable)
@@ -73,7 +45,7 @@ async def _finish(awaitable: Awaitable[T]) -> T:
 
 async def _owned(awaitable: Awaitable[T], cleanup: Callable[[T], Awaitable[Any]],
                  cancel_pending: Callable[[], None] | None = None) -> T:
-    task = asyncio.ensure_future(_await(awaitable))
+    task = asyncio.ensure_future(awaitable)
     try:
         await asyncio.wait({task})  # Keep ownership of the result even on cancellation.
         return task.result()
@@ -158,11 +130,11 @@ def _session_options(cwd: str | os.PathLike[str] | None, model: str | None,
 
 
 class _Lifecycle(AsyncIterator[Json]):
-    def __init__(self, stream: _native.NativeLifecycle):
+    def __init__(self, stream: _runtime.Stream):
         self._stream = stream
 
     async def __anext__(self) -> Json:
-        event = await _await(self._stream.next())
+        event = await self._stream.next()
         if event is None:
             raise StopAsyncIteration
         return event
@@ -170,8 +142,8 @@ class _Lifecycle(AsyncIterator[Json]):
 
 class Agent:
     """One native agent connection; use an async context or call shutdown()."""
-    def __init__(self, handle: _native.NativeAgent):
-        self._native = handle
+    def __init__(self, handle: _runtime.Agent):
+        self._handle = handle
 
     @classmethod
     async def spawn(cls, *, agent: str | None = None, executable: str | None = None,
@@ -196,7 +168,7 @@ class Agent:
             for name, observer in handlers:
                 if name is not None and name != raw["tool"]["name"]:
                     continue
-                tool = ToolRecord._from_native(copy.deepcopy(raw["tool"]) if len(handlers) > 1 else raw["tool"])
+                tool = ToolRecord._from_record(copy.deepcopy(raw["tool"]) if len(handlers) > 1 else raw["tool"])
                 try:
                     if hooks.run_sync_in_thread and not inspect.iscoroutinefunction(observer):
                         result = await asyncio.to_thread(observer, tool)
@@ -269,8 +241,8 @@ class Agent:
         before = decision(hooks._before) if hooks else None
         after = decision(hooks._after) if hooks else None
         handle = await _owned(
-            _sync(lambda: _native.spawn_agent(config, handler, tool_callback, prompt_callback, before, after)),
-            lambda h: asyncio.to_thread(h.shutdown_blocking),
+            _runtime.Agent(config, handler, tool_callback, prompt_callback, before, after).start(),
+            lambda h: h.shutdown(),
         )
         return cls(handle)
 
@@ -312,49 +284,49 @@ class Agent:
 
     @staticmethod
     def available() -> list[dict[str, str]]:
-        return _native.agents()
+        return _providers.agents()
 
     @staticmethod
     async def install(agent: str, *, offline: bool = False) -> Json:
-        return await _await(_sync(lambda: _native.install_agent(agent, offline)))
+        return await _providers.install_agent(agent, offline)
 
     @property
     def info(self) -> Json:
-        return cast(Json, _sync(lambda: self._native.get("info")))
+        return cast(Json, self._handle.get("info"))
 
     @property
     def capabilities(self) -> dict[str, bool | None]:
-        return cast(dict[str, bool | None], _sync(lambda: self._native.get("capabilities")))
+        return cast(dict[str, bool | None], self._handle.get("capabilities"))
 
     def lifecycle(self) -> AsyncIterator[Json]:
         """Subscribe immediately to this connection's session and turn events."""
-        return _Lifecycle(self._native.lifecycle())
+        return _Lifecycle(self._handle.lifecycle())
 
     @property
     def authentication(self) -> State:
-        return _state(_sync(lambda: self._native.get("authentication")))
+        return _state(self._handle.get("authentication"))
 
     @property
     def auth_methods(self) -> list[Json]:
-        return cast(list[Json], _sync(lambda: self._native.get("authMethods")))
+        return cast(list[Json], self._handle.get("authMethods"))
 
     @property
     def pending_interactions(self) -> list[Interaction]:
-        return [_interaction(item) for item in _sync(lambda: self._native.get("pendingInteractions"))]
+        return [_interaction(item) for item in self._handle.get("pendingInteractions")]
 
     @property
     def closed(self) -> bool:
-        return bool(_sync(lambda: self._native.get("closed")))
+        return bool(self._handle.get("closed"))
 
     @property
     def stderr(self) -> str:
-        return self._native.stderr()
+        return self._handle.stderr()
 
     async def session(self, cwd: str | os.PathLike[str] | None = None, *, model: str | None = None,
                       queue_capacity: int | None = None, mcp_servers: list[Json] | None = None,
                       meta: Json | None = None) -> Session:
         options = _session_options(cwd, model, queue_capacity, mcp_servers, meta)
-        handle = await _owned(_sync(lambda: self._native.session(options)), lambda h: h.control("close"))
+        handle = await _owned(self._handle.session(options), lambda h: h.control("close"))
         return Session(handle)
 
     async def resume(self, id: str, cwd: str | os.PathLike[str] | None = None, *, model: str | None = None,
@@ -363,17 +335,17 @@ class Agent:
         if not isinstance(id, str) or not id:
             raise ValueError("resume requires the native session ID")
         options = _session_options(cwd, model, queue_capacity, mcp_servers, meta)
-        handle = await _owned(_sync(lambda: self._native.resume(id, options)), lambda h: h.control("close"))
+        handle = await _owned(self._handle.resume(id, options), lambda h: h.control("close"))
         return Session(handle)
 
     async def list_sessions(self, *, cwd: str | os.PathLike[str] | None = None, cursor: str | None = None) -> Json:
-        return await _await(self._native.list_sessions(os.fspath(cwd) if cwd is not None else None, cursor))
+        return await self._handle.list_sessions(os.fspath(cwd) if cwd is not None else None, cursor)
 
     async def authenticate(self, method_id: str) -> Json:
-        return await _await(self._native.authenticate(method_id))
+        return await self._handle.authenticate(method_id)
 
     async def shutdown(self) -> None:
-        await _await(asyncio.to_thread(self._native.shutdown_blocking))
+        await self._handle.shutdown()
 
     async def __aenter__(self) -> Agent:
         return self
@@ -400,56 +372,56 @@ async def _exit(cleanup: Awaitable[Any], original: BaseException | None) -> None
 
 
 class Session:
-    def __init__(self, handle: _native.NativeSession):
-        self._native = handle
+    def __init__(self, handle: _runtime.Session):
+        self._handle = handle
 
     @property
     def id(self) -> str:
-        return self._native.id()
+        return self._handle.id()
 
     @property
     def state(self) -> State:
-        return _state(_sync(lambda: self._native.get("state")))
+        return _state(self._handle.get("state"))
 
     @property
     def settings(self) -> SessionSettings:
-        data = _sync(lambda: self._native.get("settings"))
+        data = self._handle.get("settings")
         return SessionSettings(**{key: Setting(**value) if value is not None else None for key, value in data.items()})
 
     @property
     def models(self) -> ModelList:
-        data = _sync(self._native.models)
+        data = self._handle.models()
         return ModelList(data["current"], [ModelInfo(**item) for item in data["models"]])
 
     @property
     def usage(self) -> Json | None:
-        return cast(Json | None, _sync(lambda: self._native.get("usage")))
+        return cast(Json | None, self._handle.get("usage"))
 
     @property
     def plan(self) -> Json | None:
-        return cast(Json | None, _sync(lambda: self._native.get("plan")))
+        return cast(Json | None, self._handle.get("plan"))
 
     @property
     def commands(self) -> list[Json]:
-        return cast(list[Json], _sync(lambda: self._native.get("commands")) or [])
+        return cast(list[Json], self._handle.get("commands") or [])
 
     @property
     def queue(self) -> list[str]:
-        return cast(list[str], _sync(lambda: self._native.get("queue")))
+        return cast(list[str], self._handle.get("queue"))
 
     @property
     def pending_interactions(self) -> list[Interaction]:
-        return [_interaction(item) for item in _sync(lambda: self._native.get("pendingInteractions"))]
+        return [_interaction(item) for item in self._handle.get("pendingInteractions")]
 
-    async def _open_turn(self, create: Callable[[_native.PendingTurn], Awaitable[_native.NativeTurn]]) -> Turn:
-        pending = _native.PendingTurn()
-        return Turn(await _owned(_sync(lambda: create(pending)), _stop, pending.cancel))
+    async def _open_turn(self, create: Callable[[_runtime.PendingTurn], Awaitable[_runtime.Turn]]) -> Turn:
+        pending = _runtime.PendingTurn()
+        return Turn(await _owned(create(pending), _stop, pending.cancel))
 
     async def start(self, input: Input, *, collect_tools: bool = False) -> Turn:
-        return await self._open_turn(lambda pending: self._native.start(input, False, collect_tools, pending))
+        return await self._open_turn(lambda pending: self._handle.start(input, False, collect_tools, pending))
 
     async def enqueue(self, input: Input, *, collect_tools: bool = False) -> Turn:
-        return await self._open_turn(lambda pending: self._native.start(input, True, collect_tools, pending))
+        return await self._open_turn(lambda pending: self._handle.start(input, True, collect_tools, pending))
 
     async def prompt(self, input: Input, *, collect_tools: bool = False) -> Reply:
         """Collect tool snapshots in first-seen order when requested."""
@@ -457,7 +429,7 @@ class Session:
         try:
             # This turn is private to prompt(), so no other reader needs buffered events.
             chunks: list[str] = []
-            while batch := await _await(turn._native.next_events()):
+            while batch := await turn._handle.next_events():
                 chunks.extend(item["text"] for item in batch if item.get("text"))
                 if batch[-1]["type"] == "finished":
                     break
@@ -468,43 +440,43 @@ class Session:
             return Reply("".join(chunks), result.stop_reason or "", result.response or {}, tools, turn.hook_stats)
         except BaseException:
             try:
-                await _finish(_stop(turn._native))
+                await _finish(_stop(turn._handle))
             except Exception:
                 pass
             raise
 
     async def compact(self) -> Turn:
-        return await self._open_turn(self._native.compact)
+        return await self._open_turn(self._handle.compact)
 
     async def command(self, name: str, args: str = "") -> Turn:
-        return await self._open_turn(lambda pending: self._native.command(name, args, pending))
+        return await self._open_turn(lambda pending: self._handle.command(name, args, pending))
 
     async def set_model(self, id: str) -> None:
-        await _await(self._native.configure("model", "", id))
+        await self._handle.configure("model", "", id)
 
     async def set_mode(self, mode: str) -> Any:
-        return await _await(self._native.configure("mode", "", mode))
+        return await self._handle.configure("mode", "", mode)
 
     async def set_thinking_effort(self, effort: str) -> None:
-        await _await(self._native.configure("thinking_effort", "", effort))
+        await self._handle.configure("thinking_effort", "", effort)
 
     async def set_approval_mode(self, mode: str) -> None:
-        await _await(self._native.configure("approval_mode", "", mode))
+        await self._handle.configure("approval_mode", "", mode)
 
     async def set_config(self, id: str, value: str) -> Any:
-        return await _await(self._native.configure("config", id, value))
+        return await self._handle.configure("config", id, value)
 
     async def cancel(self) -> None:
-        await _await(self._native.control("cancel"))
+        await self._handle.control("cancel")
 
     async def cancel_all(self) -> None:
-        await _await(self._native.control("cancel_all"))
+        await self._handle.control("cancel_all")
 
     async def clear_queue(self) -> None:
-        await _await(self._native.control("clear_queue"))
+        await self._handle.control("clear_queue")
 
     async def close(self) -> None:
-        await _await(self._native.control("close"))
+        await self._handle.control("close")
 
     async def __aenter__(self) -> Session:
         return self
@@ -514,15 +486,15 @@ class Session:
         await _exit(self.close(), exc)
 
 
-async def _stop(handle: _native.NativeTurn) -> None:
-    await _await(handle.cancel())
-    await _await(handle.result())
+async def _stop(handle: _runtime.Turn) -> None:
+    await handle.cancel()
+    await handle.result()
 
 
 class Turn:
     """A turn's event stream and controls. Use async with for early-break cleanup."""
-    def __init__(self, handle: _native.NativeTurn):
-        self._native = handle
+    def __init__(self, handle: _runtime.Turn):
+        self._handle = handle
         self._events: deque[dict[str, Any]] = deque()
         self._ended = False
         self._reading = False
@@ -530,33 +502,33 @@ class Turn:
 
     @property
     def id(self) -> str:
-        return self._native.id()
+        return self._handle.id()
 
     @property
     def state(self) -> State:
-        return _state(_sync(self._native.state))
+        return _state(self._handle.state())
 
     @property
     def tool_calls(self) -> list[ToolRecord]:
         """Current snapshot in first-seen order when collection was enabled."""
-        return [ToolRecord._from_native(item) for item in _sync(self._native.tool_calls)]
+        return [ToolRecord._from_record(item) for item in self._handle.tool_calls()]
 
     @property
     def hook_stats(self) -> HookStats:
-        raw = self._native.hook_stats()
+        raw = self._handle.hook_stats()
         return HookStats(raw["dropped"], raw["timedOut"], raw["failed"], raw.get("skippedUpdates", 0))
 
     async def result(self) -> Outcome:
-        return _outcome(await _await(self._native.result()))
+        return _outcome(await self._handle.result())
 
     async def steer(self, text: str) -> Json:
-        return await _await(self._native.steer(text))
+        return await self._handle.steer(text)
 
     async def cancel(self) -> None:
-        await _await(self._native.cancel())
+        await self._handle.cancel()
 
     async def _read_events(self) -> None:
-        events = await _await(self._native.next_events())
+        events = await self._handle.next_events()
         self._events.extend(events)
         if not events:
             self._ended = True
@@ -608,4 +580,4 @@ class Turn:
 
     async def __aexit__(self, exc_type: type[BaseException] | None, exc: BaseException | None,
                         tb: TracebackType | None) -> None:
-        await _exit(_stop(self._native), exc)
+        await _exit(_stop(self._handle), exc)

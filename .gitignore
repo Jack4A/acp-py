@@ -16,3 +16,6 @@ __pycache__/
 .env.*
 !.env.example
 *.pem
+
+/build/
+*.egg-info/

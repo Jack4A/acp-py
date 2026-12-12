@@ -1,4 +1,4 @@
-"""Opt-in real-model acceptance through Python bindings; never part of installation."""
+"""Opt-in real-model acceptance through the Python SDK."""
 import asyncio
 from datetime import datetime, timezone
 import json

@@ -1,0 +1,10 @@
+{
+  "codex": {"name":"Codex","package":"@openai/codex@0.166.0","args":["app-server"]},
+  "claude": {"name":"Claude Code","package":"@anthropic-ai/claude-code@2.1.100","args":[]},
+  "opencode": {"name":"OpenCode","package":"opencode-ai@1.19.5","args":["acp"]},
+  "gemini": {"name":"Gemini CLI","package":"@google/gemini-cli@0.68.0","args":["--acp"]},
+  "qwen": {"name":"Qwen Code","package":"@qwen-code/qwen-code@0.27.2","args":["--acp"]},
+  "kimi": {"name":"Kimi Code","package":"@moonshot-ai/kimi-code@2.5.3","args":["acp"]},
+  "copilot": {"name":"GitHub Copilot","package":"@github/copilot@1.0.109","args":["--acp","--stdio"]},
+  "cursor": {"name":"Cursor CLI","package":"cursor-agent@2026.11.11-b912975","args":["acp"]}
+}
