@@ -1,13 +1,19 @@
 """Compile-time example, not executed by mypy."""
-from acp_py import Agent, Event, Interaction, Json, Reply
+from acp_py import Agent, Event, Hooks, Interaction, Json, Reply, ToolRecord
 
 async def main() -> None:
     async def permission(request: Json) -> bool:
         return False
 
-    async with await Agent.codex(on_permission=permission, thinking_effort='high') as agent:
+    hooks = Hooks()
+
+    @hooks.tool_finished
+    async def finished(tool: ToolRecord) -> None:
+        print(tool.name, tool.status, tool.duration_ms)
+
+    async with await Agent.codex(hooks=hooks, on_permission=permission, thinking_effort='high') as agent:
         session = await agent.session(queue_capacity=3)
-        reply: Reply = await session.prompt('Inspect this repository')
+        reply: Reply = await session.prompt('Inspect this repository', collect_tools=True)
         print(reply.text)
         async with await session.start('Summarize findings') as turn:
             async for event in turn:

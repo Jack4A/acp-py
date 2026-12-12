@@ -69,9 +69,61 @@ Useful next steps in the [online guide](https://jack4a.github.io/acp-rs/):
 - Permissions, structured questions and interaction state.
 - Model discovery, settings and custom provider registration.
 
+## Tool observers and history
+
+Run `python examples/tool_hooks.py` from this checkout after building the SDK. The local fixture
+starts Read and Search, then finishes Search first with a simulated failure.
+Use `python examples/tool_hooks.py codex` to try a configured Codex agent in the current directory.
+Use `python examples/tool_hooks.py --stream` to print text chunks alongside hooks.
+
+```python
+from acp_py import Agent, Hooks
+
+hooks = Hooks()
+
+@hooks.tool_started
+def started(tool):
+    print(tool.tool_call_id, tool.name)
+
+@hooks.tool_finished
+async def finished(tool):
+    print(tool.status, tool.duration_ms)
+
+async def inspect_project():
+    async with await Agent.codex(hooks=hooks) as agent:
+        session = await agent.session()
+        reply = await session.prompt("Inspect the project", collect_tools=True)
+        return reply.tool_calls
+```
+
+Register one synchronous or asynchronous observer per phase. The default
+`collect_tools=False` leaves `reply.tool_calls` empty. Collection also works without hooks.
+
+`name` uses the agent's tool name when available and falls back to the display
+`title`. A later title change preserves an explicit name. Missing or null
+updates retain prior input, output and content. An empty content array clears
+previous content.
+
+Records follow first appearance within a turn. The SDK merges updates by tool
+call ID. Agents may omit inputs, outputs, or even entire calls. Check `content`
+for structured results such as file diffs. Duration measures the observed
+interval. Only a reported `completed` or `failed` status fires the finish hook.
+These callbacks observe activity and cannot authorize or block execution.
+
+Callbacks run in order per turn. The default timeout is 5000 ms per callback
+and the queue holds 256 events. Pass `hook_timeout_ms=1000, hook_capacity=64` alongside `hooks` when starting the agent.
+Both values must be positive integers. Once a turn ends, queued callbacks
+share a single timeout budget. Host code already running may continue.
+
+Read `reply.hook_stats` or `turn.hook_stats` after completion, even with history disabled.
+`dropped` counts events skipped when the queue fills or the drain deadline
+expires. `timed_out` counts callbacks exceeding their budget and `failed` counts
+reported callback errors. These counters reset per turn. Opt-in history
+is independent of this queue.
+
 ## Source development
 
-Requirements: Rust 1.88+, CPython 3.10+ and maturin 1.16+. Building from source fetches the pinned Rust core and common binding crate from `Jack4A/acp-rs`.
+Requirements: Rust 1.88+, CPython 3.10+ and maturin 1.16+. Cargo fetches the pinned Rust core from GitHub. You can build this repository on its own.
 
 ```sh
 python3.12 -m venv .venv
@@ -89,7 +141,7 @@ maturin build --release --locked --out dist
 maturin sdist --out dist
 ```
 
-Source builds require network access to Cargo dependencies and the pinned GitHub core. The deterministic tests use `tests/support/agent.py` and do not call real models. Opt-in real-agent checks are in `python/verify_real.py` and `python/verify_controls.py` and require separately configured credentials.
+Source builds require network access to Cargo dependencies. The deterministic tests use `tests/support/agent.py` and do not call real models. Opt-in real-agent checks are in `python/verify_real.py` and `python/verify_controls.py` and require separately configured credentials.
 
 ## Documentation
 

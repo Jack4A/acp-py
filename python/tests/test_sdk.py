@@ -7,8 +7,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import AsyncMock, patch
 
-from acp_py import Agent, SdkError
+from acp_py import Agent, Hooks, SdkError, Session
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / 'tests/support/agent.py'
@@ -28,10 +29,192 @@ async def wait_tool(turn):
 
 
 class SdkTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hook_error_and_mutation_do_not_affect_later_callbacks_or_history(self):
+        hooks = Hooks()
+        finished = []
+
+        @hooks.tool_started
+        async def broken(tool):
+            if tool.tool_call_id == "a":
+                tool.input["path"] = "changed by callback"
+                raise RuntimeError("observer failed")
+
+        @hooks.tool_finished
+        def record(tool):
+            finished.append(tool.tool_call_id)
+
+        session = await (await self.agent(hooks=hooks)).session()
+        errors = []
+        with patch.object(sys, "unraisablehook", lambda err: errors.append(str(err.exc_value))):
+            reply = await asyncio.wait_for(session.prompt("tools", collect_tools=True), 3)
+        self.assertEqual(errors, ["observer failed"])
+        self.assertEqual(reply.hook_stats.failed, 1)
+        self.assertEqual(finished, ["b", "a"])
+        self.assertEqual(reply.tool_calls[0].input, {"path": "x"})
+        self.assertEqual(reply.text, "done")
+        self.assertEqual((await session.prompt("next", collect_tools=True)).tool_calls, [])
+
+    async def test_cancel_does_not_emit_a_fake_finish_or_run_queued_hooks(self):
+        hooks = Hooks()
+        started = asyncio.Event()
+        seen = []
+
+        @hooks.tool_started
+        def begin(tool):
+            seen.append(("start", tool.turn_id, tool.tool_call_id))
+            started.set()
+
+        @hooks.tool_finished
+        def end(tool):
+            seen.append(("finish", tool.turn_id, tool.tool_call_id))
+
+        session = await (await self.agent(hooks=hooks)).session()
+        active = await session.start("wait")
+        await asyncio.wait_for(started.wait(), 3)
+        queued = await session.enqueue("tools")
+        await active.cancel()
+        self.assertEqual((await active.result()).status, "cancelled")
+        self.assertEqual((await queued.result()).status, "not_started")
+        self.assertEqual(seen, [("start", active.id, "wait")])
+        reply = await session.prompt("metadata", collect_tools=True)
+        self.assertEqual(reply.tool_calls[0].content[0]["type"], "diff")
+        self.assertEqual(seen[-1], ("finish", reply.tool_calls[0].turn_id, "inspect"))
+
+    async def test_hook_limits_and_stats_without_history(self):
+        for options in ({"hook_capacity": 0}, {"hook_timeout_ms": 0}):
+            with self.assertRaises(SdkError):
+                await self.agent(**options)
+        hooks = Hooks()
+        gate = asyncio.Event()
+
+        @hooks.tool_started
+        @hooks.tool_finished
+        async def slow(tool):
+            await gate.wait()
+
+        agent = await self.agent(hooks=hooks, hook_capacity=1, hook_timeout_ms=40)
+        session = await agent.session()
+        try:
+            reply = await asyncio.wait_for(session.prompt("tools"), 2)
+            stats = reply.hook_stats
+            self.assertGreaterEqual(stats.timed_out, 1)
+            self.assertEqual(stats.dropped + stats.timed_out, 4)
+            self.assertEqual(reply.tool_calls, [])
+            turn = await session.start("next")
+            await turn.result()
+            self.assertEqual(turn.hook_stats.timed_out, 0)
+        finally:
+            gate.set()
+
+    def test_invalid_tool_handlers_fail_at_registration(self):
+        hooks = Hooks()
+        with self.assertRaisesRegex(TypeError, 'tool_started'):
+            hooks.tool_started(123)
+        with self.assertRaisesRegex(TypeError, 'tool_finished'):
+            hooks.tool_finished(None)
+
+    async def test_tool_history_is_independent_across_concurrent_sessions(self):
+        agent = await self.agent()
+        left, right = await asyncio.gather(agent.session(), agent.session())
+        first, second = await asyncio.gather(
+            left.prompt("tools", collect_tools=True),
+            right.prompt([{"type": "text", "text": "tools"}], collect_tools=True),
+        )
+        for session, reply in [(left, first), (right, second)]:
+            self.assertEqual([tool.tool_call_id for tool in reply.tool_calls], ["a", "b"])
+            self.assertTrue(all(tool.session_id == session.id for tool in reply.tool_calls))
+
+    async def test_tool_observers_and_history(self):
+        hooks = Hooks()
+        seen = []
+
+        @hooks.tool_started
+        def started(call):
+            seen.append(("start", call.tool_call_id))
+
+        @hooks.tool_finished
+        async def finished(call):
+            await asyncio.sleep(0)
+            seen.append(("finish", call.tool_call_id))
+
+        session = await (await self.agent(hooks=hooks)).session()
+        reply = await session.prompt("tools", collect_tools=True)
+        self.assertEqual(reply.text, "done")
+        self.assertEqual(seen, [("start", "a"), ("start", "b"), ("finish", "b"), ("finish", "a")])
+        first, second = reply.tool_calls
+        self.assertEqual(first.input, {"path": "x"})
+        self.assertEqual(first.output, {"value": 42})
+        self.assertEqual(first.name, "read_file")
+        self.assertEqual(first.title, "Reading x")
+        self.assertEqual(first.content, [])
+        self.assertEqual(first.session_id, session.id)
+        self.assertIsNotNone(first.duration_ms)
+        self.assertEqual(second.status, "failed")
+        self.assertEqual((await session.prompt("tools")).tool_calls, [])
+        seen.clear()
+        turn = await session.start("metadata")
+        await turn.result()
+        self.assertEqual(seen, [("start", "inspect"), ("finish", "inspect")])
+
+    async def test_prompt_reads_batches_until_finished(self):
+        handle = AsyncMock()
+        handle.next_events.side_effect = [
+            [{"type": "text", "text": "a"}, {"type": "thought", "thought": "private"}],
+            [{"type": "text", "text": "b"}, {"type": "finished"}],
+        ]
+        handle.hook_stats = lambda: {"failed": 0, "timedOut": 0, "dropped": 0}
+        handle.result.return_value = {"status": "completed", "stopReason": "end_turn"}
+        native = AsyncMock()
+        native.start.return_value = handle
+        reply = await Session(native).prompt("hello")
+        self.assertEqual(reply.text, "ab")
+        self.assertEqual(handle.next_events.await_count, 2)
+        handle.cancel.assert_not_awaited()
+
+    async def test_prompt_cancels_on_batch_failure(self):
+        handle = AsyncMock()
+        handle.next_events.side_effect = [
+            [{"type": "text", "text": "a"}], RuntimeError("lagged"),
+        ]
+        native = AsyncMock()
+        native.start.return_value = handle
+        with self.assertRaisesRegex(RuntimeError, "lagged"):
+            await Session(native).prompt("hello")
+        handle.cancel.assert_awaited_once()
+        handle.result.assert_awaited_once()
+
+    async def test_prompt_cancellation_during_batch_read(self):
+        reading = asyncio.Event()
+
+        async def blocked_read():
+            reading.set()
+            await asyncio.Future()
+
+        handle = AsyncMock()
+        handle.next_events.side_effect = blocked_read
+        native = AsyncMock()
+        native.start.return_value = handle
+        task = asyncio.create_task(Session(native).prompt("hello"))
+        await asyncio.wait_for(reading.wait(), timeout=1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        handle.cancel.assert_awaited_once()
+        handle.result.assert_awaited_once()
+
     async def agent(self, **options):
         agent = await Agent.command(sys.executable, args=[str(FIXTURE)], **options)
         self.addAsyncCleanup(agent.shutdown)
         return agent
+
+    def test_waiting_state_without_active_turn(self):
+        class WaitingSession:
+            def get(self, field):
+                return {"Waiting": {"turn_id": None, "interactions": 1}}
+
+        state = Session(WaitingSession()).state
+        self.assertIsNone(state.turn_id)
+        self.assertEqual(state.interactions, 1)
 
     async def test_discovery_and_invalid_inputs(self):
         self.assertEqual(len(Agent.available()), 8)
@@ -375,6 +558,18 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SdkError) as error:
             await agent.shutdown()
         self.assertEqual(error.exception.code, 'AgentExited')
+
+    async def test_tool_hook_demo_exits_cleanly(self):
+        # Only a fresh interpreter exercises shutdown during Python finalization.
+        demo = ROOT / "examples" / "tool_hooks.py"
+        for args in ([], ["--stream"]):
+            proc = await asyncio.to_thread(
+                subprocess.run, [sys.executable, "-X", "utf8", str(demo), *args],
+                capture_output=True, encoding="utf-8", timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.count("[结束]"), 2)
+            self.assertIn("done", proc.stdout)
 
     async def test_shutdown_reaps_child_process(self):
         with tempfile.TemporaryDirectory() as tmp:

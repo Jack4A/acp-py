@@ -112,13 +112,34 @@ fn callback_future(
     })
 }
 #[pyfunction]
-#[pyo3(signature=(options, callback=None))]
+#[pyo3(signature=(options, callback=None, tool_callback=None))]
 fn spawn_agent<'py>(
     py: Python<'py>,
     options: Bound<'py, PyAny>,
     callback: Option<Py<PyAny>>,
+    tool_callback: Option<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let mut builder = common::builder(from_py(&options)?).map_err(error)?;
+    if let Some(callback) = tool_callback {
+        let callback = Arc::new(callback);
+        let locals = Arc::new(pyo3_async_runtimes::tokio::get_current_locals(py)?);
+        builder = builder.on_tool_fallible(move |event| {
+            let locals = locals.clone();
+            let callback = callback.clone();
+            async move {
+                let result = async {
+                    let data = common::value(event).map_err(error)?;
+                    callback_future(&locals, &callback, data)?.await
+                }
+                .await;
+                if let Err(e) = result {
+                    Python::attach(|py| e.write_unraisable(py, Some(callback.bind(py))));
+                    return Err(());
+                }
+                Ok(())
+            }
+        });
+    }
     if let Some(callback) = callback {
         let callback = Arc::new(callback);
         let locals = Arc::new(pyo3_async_runtimes::tokio::get_current_locals(py)?);
@@ -245,9 +266,11 @@ impl NativeAgent {
             output(common::value(agent.authenticate(method).await.map_err(error)?).map_err(error)?)
         })
     }
-    fn shutdown<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let agent = self.inner.clone();
-        future_into_py(py, async move { agent.shutdown().await.map_err(error) })
+    // Called by asyncio.to_thread so Python joins the final worker before
+    // interpreter teardown. A detached Tokio callback can race finalization.
+    fn shutdown_blocking(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(self.inner.shutdown()))
+            .map_err(error)
     }
 }
 #[pyclass]
@@ -274,11 +297,13 @@ impl NativeSession {
             common::value(self.inner.models().map_err(error)?).map_err(error)?,
         )
     }
+    #[pyo3(signature=(input, queue, collect_tools=false))]
     fn start<'py>(
         &self,
         py: Python<'py>,
         input: Bound<'py, PyAny>,
         queue: bool,
+        collect_tools: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let value = from_py(&input)?;
         let blocks: Vec<acp_rs::schema::ContentBlock> = match value {
@@ -292,6 +317,8 @@ impl NativeSession {
         future_into_py(py, async move {
             let turn = if queue {
                 session.enqueue_blocks(blocks).await
+            } else if collect_tools {
+                session.start_blocks_with_tools(blocks).await
             } else {
                 session.start_blocks(blocks).await
             }
@@ -382,6 +409,12 @@ impl NativeTurn {
     }
     fn state(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         to_py(py, common::value(self.control.state()).map_err(error)?)
+    }
+    fn hook_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        to_py(py, common::value(self.control.hook_stats()).map_err(error)?)
+    }
+    fn tool_calls(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        to_py(py, common::value(self.control.tool_calls()).map_err(error)?)
     }
     fn result<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let turn = self.control.clone();

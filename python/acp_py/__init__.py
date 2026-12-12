@@ -13,14 +13,14 @@ from typing import Any, TypeVar, cast
 
 from . import _native
 from ._types import (
-    Event, Input, Interaction, InteractionEvent, InteractionHandler, Json,
+    Event, Hooks, HookStats, ToolRecord, Input, Interaction, InteractionEvent, InteractionHandler, Json,
     ModelDefinition, ModelInfo, ModelList, Outcome, PermissionDecision,
     PermissionHandler, ProviderOptions, QuestionHandler, Reply, SessionSettings,
     Setting, SpawnOptions, State,
 )
 
 __all__ = [
-    "Agent", "Session", "Turn", "SdkError", "Event", "Reply", "Outcome", "State",
+    "Agent", "Hooks", "HookStats", "ToolRecord", "Session", "Turn", "SdkError", "Event", "Reply", "Outcome", "State",
     "Interaction", "InteractionEvent", "Setting", "SessionSettings", "ModelInfo",
     "ModelList", "Input", "Json", "ModelDefinition", "ProviderOptions", "SpawnOptions",
     "PermissionDecision", "PermissionHandler", "QuestionHandler", "InteractionHandler",
@@ -87,7 +87,7 @@ def _state(raw: Any) -> State:
     data = {} if isinstance(raw, str) else raw[name]
     return State(
         status=re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower(),
-        turn_id=str(data["turn_id"]) if "turn_id" in data else None,
+        turn_id=str(data["turn_id"]) if data.get("turn_id") is not None else None,
         interactions=data.get("interactions"), method_id=data.get("method_id"),
         error=data if name == "Failed" else None,
     )
@@ -127,6 +127,7 @@ def _event(raw: Json) -> Event:
 
 # Only SDK options are renamed. Native ACP payloads and environment keys are untouched.
 _OPTION_NAMES = {
+    "hook_timeout_ms": "hookTimeoutMs", "hook_capacity": "hookCapacity",
     "thinking_effort": "thinkingEffort", "approval_mode": "approvalMode",
     "allow_url_elicitation": "allowUrlElicitation", "context_window": "contextWindow",
     "base_url": "baseUrl", "api_key_env": "apiKeyEnv", "api_key": "apiKey",
@@ -161,9 +162,22 @@ class Agent:
                     models: list[ModelDefinition] | None = None, provider: ProviderOptions | None = None,
                     thinking_effort: str | None = None, mode: str | None = None,
                     approval_mode: str | None = None, allow_url_elicitation: bool = False,
+                    hooks: Hooks | None = None, hook_timeout_ms: int = 5000, hook_capacity: int = 256,
                     on_interaction: InteractionHandler | None = None,
                     on_permission: PermissionHandler | None = None,
                     on_question: QuestionHandler | None = None) -> Agent:
+        if hooks is not None and not isinstance(hooks, Hooks):
+            raise TypeError("hooks must be a Hooks instance")
+
+        async def observe(raw: Json) -> None:
+            if hooks is None:
+                return
+            observer = hooks._handlers.get(raw["phase"])
+            if observer is not None:
+                result = observer(ToolRecord._from_native(raw["tool"]))
+                if inspect.isawaitable(result):
+                    await result
+
         for handler in (on_interaction, on_permission, on_question):
             if handler is not None and not callable(handler):
                 raise TypeError("Interaction handlers must be callable")
@@ -187,9 +201,12 @@ class Agent:
             "offline": offline, "model": model, "models": models, "provider": provider,
             "thinking_effort": thinking_effort, "mode": mode, "approval_mode": approval_mode,
             "allow_url_elicitation": allow_url_elicitation,
+            "hook_timeout_ms": hook_timeout_ms, "hook_capacity": hook_capacity,
         }.items() if v is not None})
         handler = callback if any(h is not None for h in (on_interaction, on_permission, on_question)) else None
-        handle = await _owned(_sync(lambda: _native.spawn_agent(config, handler)), lambda h: h.shutdown())
+        tool_callback = observe if hooks is not None else None
+        handle = await _owned(_sync(lambda: _native.spawn_agent(config, handler, tool_callback)),
+                              lambda h: asyncio.to_thread(h.shutdown_blocking))
         return cls(handle)
 
     @classmethod
@@ -287,7 +304,7 @@ class Agent:
         return await _await(self._native.authenticate(method_id))
 
     async def shutdown(self) -> None:
-        await _await(self._native.shutdown())
+        await _await(asyncio.to_thread(self._native.shutdown_blocking))
 
     async def __aenter__(self) -> Agent:
         return self
@@ -361,14 +378,25 @@ class Session:
     async def enqueue(self, input: Input) -> Turn:
         return Turn(await _owned(_sync(lambda: self._native.start(input, True)), lambda h: _stop(h)))
 
-    async def prompt(self, input: Input) -> Reply:
-        turn = await self.start(input)
+    async def prompt(self, input: Input, *, collect_tools: bool = False) -> Reply:
+        """Collect tool snapshots in first-seen order when requested."""
+        if collect_tools:
+            handle = await _owned(_sync(lambda: self._native.start(input, False, True)), _stop)
+            turn = Turn(handle)
+        else:
+            turn = await self.start(input)
         try:
-            text = "".join([event.text or "" async for event in turn])
+            # This turn is private to prompt(), so no other reader needs buffered events.
+            chunks: list[str] = []
+            while batch := await _await(turn._native.next_events()):
+                chunks.extend(item["text"] for item in batch if item.get("text"))
+                if batch[-1]["type"] == "finished":
+                    break
             result = await turn.result()
             if result.status == "not_started":
                 raise SdkError(result.reason or "Turn did not start", "NotStarted")
-            return Reply(text, result.stop_reason or "", result.response or {})
+            tools = [ToolRecord._from_native(item) for item in turn._native.tool_calls()] if collect_tools else []
+            return Reply("".join(chunks), result.stop_reason or "", result.response or {}, tools, turn.hook_stats)
         except BaseException:
             try:
                 await _finish(_stop(turn._native))
@@ -438,6 +466,11 @@ class Turn:
     @property
     def state(self) -> State:
         return _state(_sync(self._native.state))
+
+    @property
+    def hook_stats(self) -> HookStats:
+        raw = self._native.hook_stats()
+        return HookStats(raw["dropped"], raw["timedOut"], raw["failed"])
 
     async def result(self) -> Outcome:
         return _outcome(await _await(self._native.result()))

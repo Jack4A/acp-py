@@ -148,6 +148,18 @@ for line in sys.stdin:
                 pending.pop(pid)
                 send({'jsonrpc':'2.0','method':'$/cancel_request','params':{'requestId':pid}})
                 reply(request_id,{'stopReason':'cancelled'})
+        elif prompt == 'tools':
+            def tool(event, key, **fields):
+                update = dict(sessionUpdate=event, toolCallId=key, **fields)
+                send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':update}})
+            tool('tool_call', 'a', name='read_file', title='Read', kind='read', status='pending', rawInput={'path':'x'})
+            tool('tool_call', 'b', title='Search', status='in_progress')
+            tool('tool_call_update', 'a', status='in_progress', title='Reading x', content=[{'type':'terminal','terminalId':'t'}])
+            tool('tool_call_update', 'b', status='failed', rawOutput='missing')
+            tool('tool_call_update', 'a', status='completed', rawInput=None, name=None, content=[], rawOutput={'value':42})
+            tool('tool_call_update', 'a', status='completed')
+            text(sid, 'done')
+            reply(request_id, {'stopReason':'end_turn'})
         elif prompt == 'metadata':
             def update(value): send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':value}})
             update({'sessionUpdate':'plan','entries':[{'content':'Inspect code','priority':'high','status':'in_progress'}]})
