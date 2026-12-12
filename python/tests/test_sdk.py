@@ -29,6 +29,64 @@ async def wait_tool(turn):
 
 
 class SdkTests(unittest.IsolatedAsyncioTestCase):
+    async def test_negotiated_tool_decisions(self):
+        hooks = Hooks(run_sync_in_thread=True)
+        calls = []
+
+        @hooks.before_tool
+        def before(request):
+            calls.append((request.turn_id, request.name, request.input["text"]))
+            if request.input["text"] == "deny":
+                return {"action": "deny", "reason": "blocked"}
+            return {"action": "replace_input", "input": {"text": "new"}}
+
+        @hooks.after_tool
+        async def after(request):
+            calls.append((request.turn_id, request.input["text"], request.output))
+            return {"action": "replace_output", "output": "filtered"}
+
+        with self.assertRaises(SdkError) as error:
+            await self.agent(hooks=hooks)
+        self.assertEqual(error.exception.code, "Unsupported")
+        async with await Agent.command(sys.executable, args=[str(FIXTURE.with_name("tool_agent.py"))],
+                                       hooks=hooks, redact_tools=True) as agent:
+            self.assertTrue(agent.capabilities["toolInterception"])
+            self.assertTrue(agent.capabilities["toolOutputReplacement"])
+            session = await agent.session()
+            self.assertEqual((await session.prompt("old")).text, "filtered")
+            self.assertEqual((await session.prompt("deny")).text, "denied:blocked")
+            self.assertEqual(calls, [("1", "echo", "old"), ("1", "new", "echo:new"), ("2", "echo", "deny")])
+
+    async def test_invalid_or_timed_out_tool_decisions(self):
+        hooks = Hooks()
+
+        @hooks.before_tool
+        async def before(request):
+            text = request.input["text"]
+            if text == "error":
+                raise ValueError("private")
+            if text == "invalid":
+                return {"action": "replace_input", "input": []}
+            if text == "empty":
+                return None
+            if text == "slow":
+                await asyncio.sleep(0.5)
+            return {"action": "continue"}
+
+        @hooks.after_tool
+        def after(request):
+            if request.input["text"] == "bad-output":
+                return {"action": "replace_output"}
+            return {"action": "continue"}
+
+        async with await Agent.command(sys.executable, args=[str(FIXTURE.with_name("tool_agent.py"))],
+                                       hooks=hooks, hook_timeout_ms=150) as agent:
+            session = await agent.session()
+            for text in ["invalid", "error", "empty", "slow"]:
+                self.assertTrue((await session.prompt(text)).text.startswith("denied:Tool hook failed"))
+            self.assertEqual((await session.prompt("bad-output")).text, "stopped")
+            self.assertEqual((await session.prompt("next")).text, "echo:next")
+
     async def test_hook_error_and_mutation_do_not_affect_later_callbacks_or_history(self):
         hooks = Hooks()
         finished = []

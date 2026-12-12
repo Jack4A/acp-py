@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "acp-rs"
 version = "0.1.0"
-source = "git+https://github.com/Jack4A/acp-rs.git?rev=9d0dcc06ac957b012ce4c9abcc56ed8491d39308#9d0dcc06ac957b012ce4c9abcc56ed8491d39308"
+source = "git+https://github.com/Jack4A/acp-rs.git?rev=e1b930f7a6636228c9efc8f4ab21be9014a39ce1#e1b930f7a6636228c9efc8f4ab21be9014a39ce1"
 dependencies = [
  "http",
  "libc",
@@ -20,7 +20,7 @@ dependencies = [
 [[package]]
 name = "acp-rs-bindings"
 version = "0.1.0"
-source = "git+https://github.com/Jack4A/acp-rs.git?rev=9d0dcc06ac957b012ce4c9abcc56ed8491d39308#9d0dcc06ac957b012ce4c9abcc56ed8491d39308"
+source = "git+https://github.com/Jack4A/acp-rs.git?rev=e1b930f7a6636228c9efc8f4ab21be9014a39ce1#e1b930f7a6636228c9efc8f4ab21be9014a39ce1"
 dependencies = [
  "acp-rs",
  "serde",

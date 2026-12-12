@@ -69,6 +69,52 @@ Useful next steps in the [online guide](https://jack4a.github.io/acp-rs/):
 - Permissions, structured questions and interaction state.
 - Model discovery, settings and custom provider registration.
 
+## Tool decisions
+
+The source build supports `@hooks.before_tool` and `@hooks.after_tool` with the Claude bridge
+and ACP peers implementing the opt-in `toolHooks` v1 extension. External Claude
+launchers require Claude Code 2.1.322 or later. When no launcher is selected or
+found, the bridge uses the SDK's bundled CLI. Unsupported agents reject the
+requested phase at startup with `Unsupported`. Register one handler per phase.
+
+```python
+from acp_py import Agent, Hooks, ToolRequest, BeforeToolDecision, AfterToolDecision
+
+hooks = Hooks()
+
+@hooks.before_tool
+def before(tool: ToolRequest) -> BeforeToolDecision:
+    if tool.name == "Edit":
+        return {"action": "deny", "reason": "Editing disabled"}
+    if tool.name == "Read" and tool.input.get("file_path") == "draft.txt":
+        return {"action": "replace_input", "input": {**tool.input, "file_path": "public.txt"}}
+    return {"action": "continue"}
+
+@hooks.after_tool
+def after(tool: ToolRequest) -> AfterToolDecision:
+    if tool.name == "Read" and isinstance(tool.output, dict):
+        file = tool.output.get("file")
+        if isinstance(file, dict) and isinstance(file.get("content"), str):
+            file["content"] = "[hidden]"
+            return {"action": "replace_output", "output": tool.output}
+    return {"action": "continue"}
+
+async def example():
+    async with await Agent.claude(hooks=hooks) as client:
+        print(client.capabilities["toolInterception"])
+```
+
+Continue and input replacement leave native permission checks in place.
+Provide the entire replacement input or result, preserving the tool's schema.
+A successful result can be changed for the model only. This cannot undo a
+write or remove data from raw events or logs. Decision handlers receive raw
+values even with observer redaction enabled. The hook timeout also applies to
+decisions, and the hook capacity limits concurrent decisions per connection.
+An invalid response, error or timeout denies a pending call. A failed result
+hook stops the Claude turn with an error. Late decisions are ignored.
+
+Run `python scripts/verify_claude_hooks.py` with the cached SDK to exercise a real CLI against a local test server without calling a paid model.
+
 ## Tool observers and history
 
 Run `python examples/tool_hooks.py` from this checkout after building the SDK. The local fixture
@@ -119,9 +165,9 @@ reject. Queued inputs are filtered once. Cancelling a task while its filter
 is pending prevents submission. A filter alone enables no tool observers.
 
 `max_tool_calls` (1024) and `max_tool_bytes` (4 MiB) bound tool history and
-callback data per turn. `hook_stats.skipped_updates` counts notifications
+observer data per turn. `hook_stats.skipped_updates` counts notifications
 beyond the ID limit. `truncated` marks omitted fields. `redact_tools=True`
-hides titles, arguments, output and content in hooks and history. Explicit
+hides titles, arguments, output and content in observers and history. Explicit
 names, IDs and raw ACP events remain visible.
 
 `agent.lifecycle()` subscribes immediately. Each subscription starts with

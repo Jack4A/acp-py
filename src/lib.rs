@@ -112,15 +112,47 @@ fn callback_future(
     })
 }
 #[pyfunction]
-#[pyo3(signature=(options, callback=None, tool_callback=None, prompt_callback=None))]
+#[pyo3(signature=(options, callback=None, tool_callback=None, prompt_callback=None, before_callback=None, after_callback=None))]
 fn spawn_agent<'py>(
     py: Python<'py>,
     options: Bound<'py, PyAny>,
     callback: Option<Py<PyAny>>,
     tool_callback: Option<Py<PyAny>>,
     prompt_callback: Option<Py<PyAny>>,
+    before_callback: Option<Py<PyAny>>,
+    after_callback: Option<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let mut builder = common::builder(from_py(&options)?).map_err(error)?;
+    let decision = |callback: Py<PyAny>| -> PyResult<_> {
+        let callback = Arc::new(callback);
+        let locals = Arc::new(pyo3_async_runtimes::tokio::get_current_locals(py)?);
+        Ok(move |request: acp_rs::ToolRequest| {
+            let callback = callback.clone();
+            let locals = locals.clone();
+            async move {
+                let failed = |_| acp_rs::Error::Io("tool callback failed".into());
+                let answer = callback_future(&locals, &callback, common::value(request)?)
+                    .map_err(failed)?
+                    .await
+                    .map_err(failed)?;
+                Python::attach(|py| from_py(answer.bind(py))).map_err(failed)
+            }
+        })
+    };
+    if let Some(callback) = before_callback {
+        let run = decision(callback)?;
+        builder = builder.before_tool(move |request| {
+            let result = run(request);
+            async move { common::tool_decision(result.await?) }
+        });
+    }
+    if let Some(callback) = after_callback {
+        let run = decision(callback)?;
+        builder = builder.after_tool(move |request| {
+            let result = run(request);
+            async move { common::tool_decision(result.await?) }
+        });
+    }
     if let Some(callback) = prompt_callback {
         let callback = Arc::new(callback);
         let locals = Arc::new(pyo3_async_runtimes::tokio::get_current_locals(py)?);

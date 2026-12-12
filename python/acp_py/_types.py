@@ -75,12 +75,64 @@ PromptHandler = Callable[[list[Json]], Union[Input, None, Awaitable[Input | None
 _Prompt = TypeVar("_Prompt", bound=PromptHandler)
 
 
+@dataclass(frozen=True)
+class ToolRequest:
+    """Tool decisions receive raw values even when redact_tools is enabled."""
+    session_id: str
+    turn_id: str
+    tool_call_id: str
+    name: str
+    input: Json
+    output: Any
+
+
+class _Continue(TypedDict):
+    action: Literal["continue"]
+
+
+class _Deny(TypedDict):
+    action: Literal["deny"]
+    reason: str
+
+
+class _ReplaceInput(TypedDict):
+    action: Literal["replace_input"]
+    input: Json
+
+
+class _ReplaceOutput(TypedDict):
+    action: Literal["replace_output"]
+    output: Any
+
+
+BeforeToolDecision = Union[_Continue, _Deny, _ReplaceInput]
+AfterToolDecision = Union[_Continue, _ReplaceOutput]
+BeforeToolHandler = Callable[[ToolRequest], Union[BeforeToolDecision, Awaitable[BeforeToolDecision]]]
+AfterToolHandler = Callable[[ToolRequest], Union[AfterToolDecision, Awaitable[AfterToolDecision]]]
+_Before = TypeVar("_Before", bound=BeforeToolHandler)
+_After = TypeVar("_After", bound=AfterToolHandler)
+
+
 class Hooks:
     """Observers run in registration order. Each event uses a snapshot of the list."""
     def __init__(self, *, run_sync_in_thread: bool = False) -> None:
         self.run_sync_in_thread = run_sync_in_thread
         self._handlers: dict[str, list[tuple[str | None, ToolHandler]]] = {"started": [], "finished": []}
         self._prompt: PromptHandler | None = None
+        self._before: BeforeToolHandler | None = None
+        self._after: AfterToolHandler | None = None
+
+    def before_tool(self, handler: _Before) -> _Before:
+        if not callable(handler):
+            raise TypeError("before_tool requires a callable")
+        self._before = handler
+        return handler
+
+    def after_tool(self, handler: _After) -> _After:
+        if not callable(handler):
+            raise TypeError("after_tool requires a callable")
+        self._after = handler
+        return handler
 
     def before_prompt(self, handler: _Prompt) -> _Prompt:
         if not callable(handler):

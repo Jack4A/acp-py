@@ -26,3 +26,21 @@ async def main() -> None:
         for item in agent.pending_interactions:
             interaction: Interaction = item
             print(interaction.type)
+
+
+def decisions() -> Hooks:
+    from acp_py import AfterToolDecision, BeforeToolDecision, ToolRequest
+
+    hooks = Hooks()
+
+    @hooks.before_tool
+    def before(request: ToolRequest) -> BeforeToolDecision:
+        if request.name == "Edit":
+            return {"action": "deny", "reason": "read-only"}
+        return {"action": "replace_input", "input": request.input}
+
+    @hooks.after_tool
+    async def after(request: ToolRequest) -> AfterToolDecision:
+        return {"action": "replace_output", "output": request.output}
+
+    return hooks

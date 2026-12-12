@@ -14,6 +14,7 @@ from typing import Any, TypeVar, cast
 
 from . import _native
 from ._types import (
+    ToolRequest, BeforeToolDecision, AfterToolDecision, BeforeToolHandler, AfterToolHandler,
     Event, Hooks, HookStats, ToolRecord, Input, Interaction, InteractionEvent, InteractionHandler, Json,
     ModelDefinition, ModelInfo, ModelList, Outcome, PermissionDecision,
     PermissionHandler, ProviderOptions, QuestionHandler, Reply, SessionSettings,
@@ -21,6 +22,7 @@ from ._types import (
 )
 
 __all__ = [
+    "ToolRequest", "BeforeToolDecision", "AfterToolDecision", "BeforeToolHandler", "AfterToolHandler",
     "Agent", "Hooks", "HookStats", "ToolRecord", "Session", "Turn", "SdkError", "Event", "Reply", "Outcome", "State",
     "Interaction", "InteractionEvent", "Setting", "SessionSettings", "ModelInfo",
     "ModelList", "Input", "Json", "ModelDefinition", "ProviderOptions", "SpawnOptions",
@@ -207,6 +209,24 @@ class Agent:
             if failure is not None:
                 raise failure
 
+        def decision(fn: BeforeToolHandler | AfterToolHandler | None) -> Callable[[Json], Awaitable[Any]] | None:
+            if fn is None:
+                return None
+
+            async def run(raw: Json) -> Any:
+                assert fn is not None and hooks is not None
+                request = ToolRequest(raw["sessionId"], raw["turnId"], raw["toolCallId"],
+                                      raw["name"], raw["input"], raw["output"])
+                if hooks.run_sync_in_thread and not inspect.iscoroutinefunction(fn):
+                    answer = await asyncio.to_thread(fn, request)
+                else:
+                    answer = fn(request)
+                if inspect.isawaitable(answer):
+                    return await answer
+                return answer
+
+            return run
+
         async def filter_prompt(blocks: list[Json]) -> Input | None:
             assert hooks is not None and hooks._prompt is not None
             if hooks.run_sync_in_thread and not inspect.iscoroutinefunction(hooks._prompt):
@@ -246,8 +266,12 @@ class Agent:
         handler = callback if any(h is not None for h in (on_interaction, on_permission, on_question)) else None
         tool_callback = observe if hooks is not None and any(hooks._handlers.values()) else None
         prompt_callback = filter_prompt if hooks is not None and hooks._prompt is not None else None
-        handle = await _owned(_sync(lambda: _native.spawn_agent(config, handler, tool_callback, prompt_callback)),
-                              lambda h: asyncio.to_thread(h.shutdown_blocking))
+        before = decision(hooks._before) if hooks else None
+        after = decision(hooks._after) if hooks else None
+        handle = await _owned(
+            _sync(lambda: _native.spawn_agent(config, handler, tool_callback, prompt_callback, before, after)),
+            lambda h: asyncio.to_thread(h.shutdown_blocking),
+        )
         return cls(handle)
 
     @classmethod
