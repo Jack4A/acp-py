@@ -17,6 +17,13 @@ async def main() -> None:
         restored = await agent.resume(session.id)
         await restored.set_model('model-id')
         print(restored.settings.model)
+        await restored.close()
+        if agent.capabilities["history"]:
+            loaded = await agent.load_session(session.id)
+            updates: list[Json] = loaded.history
+            for update in updates:
+                print(update["sessionId"], update["update"]["sessionUpdate"])
+            await loaded.close()
         for item in agent.pending_interactions:
             interaction: Interaction = item
             print(interaction.type)

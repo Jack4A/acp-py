@@ -250,6 +250,19 @@ impl NativeAgent {
             })
         })
     }
+    fn load_session<'py>(
+        &self,
+        py: Python<'py>,
+        id: String,
+        cwd: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let agent = self.inner.clone();
+        future_into_py(py, async move {
+            Ok(NativeSession {
+                inner: agent.load_session(id, cwd).await.map_err(error)?,
+            })
+        })
+    }
     #[pyo3(signature=(cwd=None,cursor=None))]
     fn list_sessions<'py>(
         &self,

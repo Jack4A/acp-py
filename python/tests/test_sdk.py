@@ -90,6 +90,15 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(SdkError) as error:
                 await other.resume('missing', tmp)
             self.assertEqual(error.exception.code, 'Rpc')
+            self.assertEqual(restored.history, [])
+            await restored.close()
+            loaded = await other.load_session(id, Path(tmp))
+            snapshot = loaded.history
+            self.assertTrue(any(n["sessionId"] == id and n["update"].get("content", {}).get("text") == "durable"
+                                for n in snapshot))
+            self.assertEqual((await loaded.prompt("recall")).text, "durable")
+            self.assertEqual(loaded.history, snapshot)
+            await loaded.close()
 
     async def test_batched_events_order_eof_and_overflow(self):
         agent = await self.agent()

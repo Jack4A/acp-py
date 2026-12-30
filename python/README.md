@@ -169,12 +169,32 @@ reconnect after a login change.
 List returns identifiers for visible conversations without titles or messages.
 The desktop controls its selected project. The SDK's `cwd` scopes the handle
 and cannot filter the account sidebar or select a native project. An explicit
-resume may navigate the app. History replay is unavailable. Close releases
-only the handle. Text submission is experimental, uses the desktop model and
-can consume quota. It refuses existing drafts, ambiguous windows and busy
-tasks. A cancel after submission detaches locally and the desktop may continue.
-Check the desktop before retrying an uncertain submission. The SDK never
-approves an action or changes the native permission mode.
+resume may navigate the app. Close releases only the local handle.
+
+For an ordered text replay, use `await app.load_session(id, cwd)` and read
+`session.history`. Ordinary resume skips replay. Loading scrolls the selected
+conversation and returns to its latest message. The snapshot contains ACP
+user and assistant text notifications, including partial text left after a
+stop. No content is fabricated for empty interrupted turns. It excludes
+attachments, tool internals and other conversations. A missing page or
+ambiguous join returns an error before any partial history is emitted.
+Desktop replay has limits of 4,096 messages, 8 MiB of text and 120 seconds.
+
+Prompts use the desktop model and can consume quota. Cancellation checks
+the current task and latest user message, presses the native stop control
+at most once, and waits for two idle observations. Inspect the turn result
+after cancelling. A confirmed native stop includes
+`response._meta.desktop.interrupted = true`. The app may keep partial
+text and use earlier prompts as context for the next turn. If the result
+is uncertain, inspect the app before trying again. The SDK never changes
+permissions, approves tools or automatically retries a submission.
+
+The opt-in live example is `examples/doubao_live.py`. Select a disposable
+test chat and set `DOUBAO_TEST_SESSION` to its listed `doubao-work:` ID.
+The `replay` action prints only message roles and sizes. The `send` and
+`stop` actions each submit one real request and require an explicit
+`--checked-gift-quota` flag. Verify the account's allowance and billing
+before using them. The `trialLabel` field only reflects the menu label.
 
 Explicit transports include `stream-json` for `qwenwork-cn`,
 `workbuddy-assistant` for `workbuddy` (China) and `doubao-work` for

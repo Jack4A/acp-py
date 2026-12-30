@@ -369,6 +369,17 @@ class Agent:
         handle = await _owned(_sync(lambda: self._native.resume(id, options)), lambda h: h.control("close"))
         return Session(handle)
 
+    async def load_session(self, id: str, cwd: str | os.PathLike[str] | None = None) -> Session:
+        """Open a session and retain the initial ordered ACP replay in session.history."""
+        if not isinstance(id, str) or not id:
+            raise ValueError("load_session requires the native session ID")
+        directory = os.getcwd() if cwd is None else os.fspath(cwd)
+        if not directory:
+            raise ValueError("load_session requires a valid workspace")
+        handle = await _owned(_sync(lambda: self._native.load_session(id, os.path.abspath(directory))),
+                              lambda h: h.control("close"))
+        return Session(handle)
+
     async def list_sessions(self, *, cwd: str | os.PathLike[str] | None = None, cursor: str | None = None) -> Json:
         return await _await(self._native.list_sessions(os.fspath(cwd) if cwd is not None else None, cursor))
 
@@ -403,6 +414,11 @@ async def _exit(cleanup: Awaitable[Any], original: BaseException | None) -> None
 
 
 class Session:
+    @property
+    def history(self) -> list[Json]:
+        """Ordered session notifications from load_session, excluding later turns."""
+        return cast(list[Json], _sync(lambda: self._native.get("history")))
+
     async def workbuddy(self, command: WorkBuddyCommand) -> Json:
         """Execute an explicit command on an attached WorkBuddy desktop task."""
         return await _await(self._native.workbuddy(command))
