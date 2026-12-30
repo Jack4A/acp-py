@@ -118,33 +118,64 @@ fn spawn_agent<'py>(
     options: Bound<'py, PyAny>,
     callback: Option<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let mut builder = common::builder(from_py(&options)?).map_err(error)?;
-    if let Some(callback) = callback {
-        let callback = Arc::new(callback);
-        let locals = Arc::new(pyo3_async_runtimes::tokio::get_current_locals(py)?);
-        builder = builder.on_interaction(move |request| {
-            let callback = callback.clone();
-            let locals = locals.clone();
-            async move {
-                let result = async {
-                    let answer =
-                        callback_future(&locals, &callback, common::interaction(&request))?.await?;
-                    Python::attach(|py| from_py(answer.bind(py)))
-                }
-                .await;
-                match result {
-                    Ok(answer) => common::interaction_response(&request, answer),
-                    Err(e) => InteractionResponse::Error(acp_rs::Error::Io(format!(
-                        "Python interaction callback failed: {e}"
-                    ))),
-                }
-            }
-        });
-    }
+    let input = from_py(&options)?;
+    let locals = callback
+        .as_ref()
+        .map(|_| pyo3_async_runtimes::tokio::get_current_locals(py))
+        .transpose()?;
     future_into_py(py, async move {
+        let mut builder = common::spawn_builder(input).await.map_err(error)?;
+        if let (Some(callback), Some(locals)) = (callback, locals) {
+            let callback = Arc::new(callback);
+            let locals = Arc::new(locals);
+            builder = builder.on_interaction(move |request| {
+                let callback = callback.clone();
+                let locals = locals.clone();
+                async move {
+                    let result = async {
+                        let answer =
+                            callback_future(&locals, &callback, common::interaction(&request))?
+                                .await?;
+                        Python::attach(|py| from_py(answer.bind(py)))
+                    }
+                    .await;
+                    match result {
+                        Ok(answer) => common::interaction_response(&request, answer),
+                        Err(e) => InteractionResponse::Error(acp_rs::Error::Io(format!(
+                            "Python interaction callback failed: {e}"
+                        ))),
+                    }
+                }
+            });
+        }
         Ok(NativeAgent {
             inner: builder.spawn().await.map_err(error)?,
         })
+    })
+}
+#[pyfunction]
+#[pyo3(signature=(search, selection=None))]
+fn discover_agents<'py>(
+    py: Python<'py>,
+    search: Bound<'py, PyAny>,
+    selection: Option<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let search = from_py(&search)?;
+    let selection = selection.as_ref().map(from_py).transpose()?;
+    future_into_py(py, async move {
+        output(common::discover(search, selection).await.map_err(error)?)
+    })
+}
+#[pyfunction]
+fn probe_runtime<'py>(
+    py: Python<'py>,
+    runtime: Bound<'py, PyAny>,
+    options: Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let runtime = from_py(&runtime)?;
+    let options = from_py(&options)?;
+    future_into_py(py, async move {
+        output(common::probe(runtime, options).await.map_err(error)?)
     })
 }
 #[pyfunction]
@@ -256,6 +287,18 @@ struct NativeSession {
 }
 #[pymethods]
 impl NativeSession {
+    fn workbuddy<'py>(
+        &self,
+        py: Python<'py>,
+        command: Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let command = common::workbuddy_command(from_py(&command)?).map_err(error)?;
+        let session = self.inner.clone();
+        future_into_py(py, async move {
+            output(session.workbuddy(command).await.map_err(error)?)
+        })
+    }
+
     fn get(&self, py: Python<'_>, field: &str) -> PyResult<Py<PyAny>> {
         to_py(
             py,
@@ -425,6 +468,8 @@ impl NativeTurn {
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("NativeError", m.py().get_type::<NativeError>())?;
     m.add_function(wrap_pyfunction!(spawn_agent, m)?)?;
+    m.add_function(wrap_pyfunction!(discover_agents, m)?)?;
+    m.add_function(wrap_pyfunction!(probe_runtime, m)?)?;
     m.add_function(wrap_pyfunction!(agents, m)?)?;
     m.add_function(wrap_pyfunction!(install_agent, m)?)?;
     m.add_class::<NativeAgent>()?;

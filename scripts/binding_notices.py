@@ -33,6 +33,13 @@ for p in sorted((packages[id] for id in seen if packages[id]['source']
     parts.append(f'\n{"=" * 72}\n{p["name"]} {p["version"]} — {p["license"]}\n')
     for file in licenses:
         parts.append(f'\n--- {file.name} ---\n{file.read_text()}\n')
+for package_id in seen:
+    p = packages[package_id]
+    if p["name"] == "acp-rs":
+        notice = Path(p["manifest_path"]).parent / "bridge/NOTICE-workbuddy.txt"
+        if notice.is_file():
+            parts.append("\n=== Agents Anywhere desktop connector ===\n" + notice.read_text())
+        break
 args.output.parent.mkdir(parents=True, exist_ok=True)
 args.output.write_text(''.join(parts).rstrip() + '\n')
 print(f'Wrote {args.output} ({len(seen)} reachable Cargo packages)')

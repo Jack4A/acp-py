@@ -7,19 +7,21 @@ import json
 import os
 import re
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from types import TracebackType
-from typing import Any, TypeVar, cast
+from typing import Any, TypeVar, cast, Literal
 
 from . import _native
 from ._types import (
     Event, Input, Interaction, InteractionEvent, InteractionHandler, Json,
     ModelDefinition, ModelInfo, ModelList, Outcome, PermissionDecision,
     PermissionHandler, ProviderOptions, QuestionHandler, Reply, SessionSettings,
-    Setting, SpawnOptions, State,
+    Setting, SpawnOptions, State, Discovery, DiscoveryIssue, DesktopService, Runtime, Preference, ProbeLevel, ProbeReport,
+    ConnectionRoute, Transport, WorkBuddyCommand,
 )
 
 __all__ = [
+    "Runtime", "Discovery", "DiscoveryIssue", "DesktopService", "Preference", "ProbeLevel", "ProbeReport", "ConnectionRoute", "Transport", "WorkBuddyCommand",
     "Agent", "Session", "Turn", "SdkError", "Event", "Reply", "Outcome", "State",
     "Interaction", "InteractionEvent", "Setting", "SessionSettings", "ModelInfo",
     "ModelList", "Input", "Json", "ModelDefinition", "ProviderOptions", "SpawnOptions",
@@ -130,6 +132,7 @@ _OPTION_NAMES = {
     "thinking_effort": "thinkingEffort", "approval_mode": "approvalMode",
     "allow_url_elicitation": "allowUrlElicitation", "context_window": "contextWindow",
     "base_url": "baseUrl", "api_key_env": "apiKeyEnv", "api_key": "apiKey",
+    "opencode_provider": "opencodeProvider", "opencode_config": "opencodeConfig",
 }
 
 
@@ -149,16 +152,29 @@ def _session_options(cwd: str | os.PathLike[str] | None, model: str | None,
             "meta": meta}.items() if v is not None}
 
 
+def _require_discovery() -> None:
+    if not hasattr(_native, "discover_agents") or not hasattr(_native, "probe_runtime"):
+        raise RuntimeError("Native SDK version mismatch. Rebuild the extension to use runtime discovery.")
+
+
+def _search(application_dirs: list[str] | None, path_dirs: list[str] | None) -> Json:
+    return {"applicationDirs": application_dirs, "pathDirs": path_dirs}
+
+
 class Agent:
     """One native agent connection; use an async context or call shutdown()."""
     def __init__(self, handle: _native.NativeAgent):
         self._native = handle
 
     @classmethod
-    async def spawn(cls, *, agent: str | None = None, executable: str | None = None,
+    async def spawn(cls, *, runtime: Runtime | None = None, transport: Literal["stream-json"] | None = None,
+                    _connect: Json | None = None,
+                    kap: Json | None = None, doubao_work_model: str | None = None,
+                    agent: str | None = None, executable: str | None = None,
                     args: list[str] | None = None, env: dict[str, str] | None = None,
                     offline: bool = False, model: str | None = None,
                     models: list[ModelDefinition] | None = None, provider: ProviderOptions | None = None,
+                    opencode_provider: str | None = None, opencode_config: str | os.PathLike[str] | None = None,
                     thinking_effort: str | None = None, mode: str | None = None,
                     approval_mode: str | None = None, allow_url_elicitation: bool = False,
                     on_interaction: InteractionHandler | None = None,
@@ -182,15 +198,40 @@ class Agent:
                 return {"optionId": response["option_id"]}
             return response
 
+        if runtime is not None:
+            _require_discovery()
         config = _options({k: v for k, v in {
+            "connect": _connect,
+            "runtime": runtime, "transport": transport, "kap": kap, "doubaoWorkModel": doubao_work_model,
             "agent": agent, "executable": executable, "args": args, "env": env,
             "offline": offline, "model": model, "models": models, "provider": provider,
+            "opencode_provider": opencode_provider,
+            "opencode_config": os.fspath(opencode_config) if opencode_config is not None else None,
             "thinking_effort": thinking_effort, "mode": mode, "approval_mode": approval_mode,
             "allow_url_elicitation": allow_url_elicitation,
         }.items() if v is not None})
         handler = callback if any(h is not None for h in (on_interaction, on_permission, on_question)) else None
         handle = await _owned(_sync(lambda: _native.spawn_agent(config, handler)), lambda h: h.shutdown())
         return cls(handle)
+
+    @classmethod
+    async def connect(cls, edition: str, *, preference: Preference = "preferDesktop",
+                      transport: Transport = "auto", model_id: str | None = None,
+                      auto_start: bool = False, server_port: int | None = None,
+                      cwd: str | os.PathLike[str] | None = None,
+                      application_dirs: list[str] | None = None,
+                      path_dirs: list[str] | None = None, **options: Any) -> Agent:
+        """Select one trusted native route. Never send a prompt or attempt login."""
+        _require_discovery()
+        request = {"edition": edition, "preference": preference, "transport": transport,
+                   "autoStart": auto_start, "serverPort": server_port,
+                   "cwd": os.fspath(cwd) if cwd is not None else None, "modelId": model_id,
+                   "search": _search(application_dirs, path_dirs)}
+        return await cls.spawn(_connect=request, **options)
+
+    @property
+    def route(self) -> ConnectionRoute | None:
+        return cast(ConnectionRoute | None, _sync(lambda: self._native.get("route")))
 
     @classmethod
     async def codex(cls, **options: Any) -> Agent:
@@ -227,6 +268,54 @@ class Agent:
     @classmethod
     async def command(cls, executable: str, **options: Any) -> Agent:
         return await cls.spawn(executable=executable, **options)
+
+    @classmethod
+    async def doubao_work(cls, *, model_id: str, **options: Any) -> Agent:
+        """Server-side OpenAPI with an explicitly supplied per-user environment."""
+        _require_discovery()
+        return await cls.spawn(doubao_work_model=model_id, **options)
+
+    @classmethod
+    async def doubao_desktop(cls, *, cwd: str | os.PathLike[str] | None = None,
+                             auto_start: bool = False) -> Agent:
+        """Use the signed Doubao Work macOS app and its existing desktop login."""
+        return await cls.connect("doubao-work", transport="doubao-desktop", cwd=cwd, auto_start=auto_start)
+
+    @classmethod
+    async def kimi_desktop(cls, *, port: int, cwd: str | os.PathLike[str], **options: Any) -> Agent:
+        """Connect to an explicitly supplied loopback KAP service."""
+        _require_discovery()
+        return await cls.spawn(kap={"port": port, "cwd": os.fspath(cwd)}, **options)
+
+    @staticmethod
+    async def discover(*, application_dirs: list[str] | None = None,
+                       path_dirs: list[str] | None = None) -> Discovery:
+        """Read local launcher metadata without running a program."""
+        _require_discovery()
+        search = _search(application_dirs, path_dirs)
+        return cast(Discovery, await _await(_sync(lambda: _native.discover_agents(search))))
+
+    @staticmethod
+    async def resolve(edition: str, *, preference: Preference = "desktopOnly",
+                      application_dirs: list[str] | None = None,
+                      path_dirs: list[str] | None = None) -> Runtime:
+        _require_discovery()
+        search = _search(application_dirs, path_dirs)
+        selection = {"edition": edition, "preference": preference}
+        return cast(Runtime, await _await(_sync(lambda: _native.discover_agents(search, selection))))
+
+    @staticmethod
+    async def probe(runtime: Runtime, *, level: ProbeLevel, cwd: str | os.PathLike[str] | None = None,
+                    timeout_ms: int = 30_000) -> ProbeReport:
+        """Run an explicit check. A session check can create vendor history."""
+        _require_discovery()
+        options = {"level": level, "cwd": os.fspath(cwd) if cwd is not None else None,
+                   "timeoutMs": timeout_ms}
+        return cast(ProbeReport, await _await(_sync(lambda: _native.probe_runtime(runtime, options))))
+
+    @classmethod
+    async def from_runtime(cls, runtime: Runtime, **options: Any) -> Agent:
+        return await cls.spawn(runtime=runtime, **options)
 
     @staticmethod
     def available() -> list[dict[str, str]]:
@@ -314,6 +403,25 @@ async def _exit(cleanup: Awaitable[Any], original: BaseException | None) -> None
 
 
 class Session:
+    async def workbuddy(self, command: WorkBuddyCommand) -> Json:
+        """Execute an explicit command on an attached WorkBuddy desktop task."""
+        return await _await(self._native.workbuddy(command))
+
+    async def workbuddy_history(self) -> AsyncIterator[list[Json]]:
+        """Yield chronological pages, starting with the most recent page."""
+        seen: set[str] = set()
+        command: WorkBuddyCommand = {"action": "history"}
+        while True:
+            page = await self.workbuddy(command)
+            yield page["items"]
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+            if cursor in seen:
+                raise RuntimeError("Repeated WorkBuddy history cursor")
+            seen.add(cursor)
+            command = {"action": "history", "beforeRequestId": cursor}
+
     def __init__(self, handle: _native.NativeSession):
         self._native = handle
 
